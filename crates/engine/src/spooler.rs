@@ -87,6 +87,7 @@ pub fn greyed(bytes: Arc<Vec<u8>>) -> Option<Option<Vec<u8>>> {
             images: true,
             annotations: true,
             keep_unknown_spots: true,
+            tint: None,
         };
         let mut recolour = |doc: &pdfcraft_cos::Document, s: &pdfcraft_cos::Stream, _: pdfcraft_edit::ColourTarget| {
             pdfcraft_optimize::recolour_image(doc, s, pdfcraft_optimize::ImageTarget::Gray)

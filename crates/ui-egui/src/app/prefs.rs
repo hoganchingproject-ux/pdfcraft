@@ -135,6 +135,25 @@ impl PdfCraftApp {
         date_text(&self.session, fmt)
     }
 
+    /// Keep heavy drawings in `dir` from now on, while the preference is on; the app calls it once at start.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn keep_drawings_in(&mut self, dir: Option<std::path::PathBuf>) {
+        self.drawings_dir = dir;
+        self.apply_keep_drawings();
+    }
+
+    /// Follow the preference; turned off, what was kept goes too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn apply_keep_drawings(&self) {
+        let Some(dir) = &self.drawings_dir else { return };
+        pdfcraft_render::keep_drawings_in(self.keep_drawings.then(|| dir.clone()), settings::MAX_KEPT_DRAWINGS);
+        if !self.keep_drawings
+            && let Err(e) = pdfcraft_render::clear_kept_drawings(dir)
+        {
+            log::warn!("the kept drawings could not be deleted: {e}");
+        }
+    }
+
     /// The user's persistent state as the typed settings the store writes. Local only.
     pub fn settings_snapshot(&self) -> PdfCraftSettings {
         let trusted: Vec<String> = self.session.trusted_certificates().iter().map(pdfcraft_engine::sign::x509::to_pem).collect();
@@ -142,6 +161,7 @@ impl PdfCraftApp {
         let size = d.paper_size();
         let layout = settings::Layout {
             reopen_last_session: Some(self.reopen_last_session),
+            keep_drawings: Some(self.keep_drawings),
             restore_last_view: Some(self.restore_last_view),
             last_views: json_text(&self.last_views_to_save()),
             system_title_bar: Some(self.title_bar_choice == TitleBarPref::System),
@@ -197,6 +217,7 @@ impl PdfCraftApp {
             comments_panel_closed: Some(self.comments_panel_closed),
             right_panel_closed: Some(self.right_panel_closed),
             ocr: json_text(&self.ocr_draft.to_pref()),
+            overlay: self.overlay.to_pref().and_then(|p| json_text(&p)),
             reduce_quality: Some(self.reduce_quality.name().to_string()),
             default_zoom: Some(self.view_defaults.zoom_name().to_string()),
             language: Some(self.language.clone()),
@@ -355,6 +376,9 @@ impl PdfCraftApp {
         if let Some(zoom) = s.organize_zoom.filter(|z| z.is_finite()) {
             let range = craft::pages::ui::ORGANIZE_ZOOM.range();
             self.organize_zoom = zoom.clamp(*range.start(), *range.end());
+        }
+        if let Some(on) = s.keep_drawings {
+            self.keep_drawings = on;
         }
         if let Some(on) = s.reopen_last_session {
             self.reopen_last_session = on;
@@ -535,6 +559,7 @@ impl PdfCraftApp {
         // Scan & OCR choices (language, engine, strategy, output mode, preprocessing and skip
         // flags); unknown or malformed values keep the defaults.
         self.ocr_draft.apply_pref(&parsed(&b.ocr).unwrap_or(serde_json::Value::Null));
+        self.overlay.apply_pref(parsed(&b.overlay).unwrap_or(serde_json::Value::Null));
         if let Some(defaults) = b.default_zoom.as_deref().and_then(|zoom| self.view_defaults.with_zoom(zoom)) {
             self.view_defaults = defaults;
         }

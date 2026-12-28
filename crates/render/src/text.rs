@@ -806,6 +806,7 @@ const SIDE_BY_SIDE_LINES: usize = 256;
 
 use craft_pdf::interpret::TransformExt;
 
+mod blocks;
 mod device;
 mod layout;
 mod order;
@@ -813,7 +814,7 @@ mod order;
 use device::{CELL_GAP, WORD_GAP};
 #[cfg(test)]
 use device::{MAX_REDRAW_TEXT, REDRAW_TEXT_BYTES, Replaced, TextDevice, ligature_letters};
-pub(crate) use device::{extract_page, extract_page_filtered};
+pub(crate) use device::{extract_page, extract_page_filtered, extract_page_noting_annotations};
 pub use layout::layout;
 #[cfg(test)]
 use layout::{from_upright, to_upright};

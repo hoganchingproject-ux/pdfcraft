@@ -6,6 +6,11 @@ pub(crate) const WINDOWS_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
     </asmv3:windowsSettings>
   </asmv3:application>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
 </assembly>
 "#;
 
@@ -24,6 +29,12 @@ mod tests {
     #[test]
     fn legacy_declaration_is_per_monitor_aware() {
         assert!(WINDOWS_MANIFEST.contains("<dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true/pm</dpiAware>"));
+    }
+
+    /// `TaskDialog`, which the program imports, is only in version 6: without this Windows won't start it.
+    #[test]
+    fn asks_for_the_common_controls_that_have_task_dialogs() {
+        assert!(WINDOWS_MANIFEST.contains("name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\""));
     }
 
     #[test]

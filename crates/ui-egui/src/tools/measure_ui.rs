@@ -31,6 +31,8 @@ pub enum Tool {
     Perimeter,
     Area,
     Calibrate,
+    /// Overlay drawings: two points that stand for the same two of another drawing.
+    Align,
 }
 impl Tool {
     pub fn name(self) -> &'static str {
@@ -39,6 +41,7 @@ impl Tool {
             Self::Perimeter => "perimeter",
             Self::Area => "area",
             Self::Calibrate => "calibrate",
+            Self::Align => "align",
         }
     }
     pub fn from_name(s: &str) -> Option<Self> {
@@ -47,6 +50,7 @@ impl Tool {
             "perimeter" => Some(Self::Perimeter),
             "area" => Some(Self::Area),
             "calibrate" => Some(Self::Calibrate),
+            "align" => Some(Self::Align),
             _ => None,
         }
     }
@@ -65,6 +69,8 @@ pub struct MeasureView {
     pub points: Vec<Point>,
     pub page: Option<usize>,
     pub tool: Option<Tool>,
+    /// The page and the two points [`Tool::Align`] picked, for Overlay drawings to take.
+    pub aligned: Option<(usize, [Point; 2])>,
     pub reading: Option<Reading>,
     pub scale: Option<Scale>,
     pub error: Option<String>,
@@ -110,6 +116,7 @@ impl Default for MeasureView {
             points: Vec::new(),
             page: None,
             tool: None,
+            aligned: None,
             reading: None,
             scale: None,
             error: None,
@@ -236,6 +243,12 @@ fn snap_to_content(
             .unwrap_or(state.sensitivity / f64::from(pixels_per_unit));
         if state.snaps.intersections && paths.intersection_limited(point, tolerance) {
             state.error = Some(tl!("This area has too many overlapping paths; intersection snapping is limited.").into());
+        }
+        // Overlay drawings asks for grid crossings, which are easily missed among the corners of the column on them.
+        if state.tool == Some(Tool::Align)
+            && let Some(crossing) = paths.grid_crossing(point, tolerance * 2.0)
+        {
+            return Some((crossing, measure::snap::SnapKind::Intersection));
         }
         if let Ok(Some(hit)) = paths.snap(point, tolerance, state.snaps) {
             return Some((hit.point, hit.kind));
@@ -422,7 +435,8 @@ impl CanvasTool for MeasureTool<'_> {
     }
 
     fn press(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) -> ToolAction {
-        if !self.doc.allows_annotation() {
+        // Picking points to line up by changes nothing.
+        if !self.doc.allows_annotation() && self.tool != Tool::Align {
             return ToolAction::Ignored;
         }
         let Some((page, point, snap)) = self.locate(pointer.pos, cx) else { return ToolAction::Done };
@@ -460,7 +474,7 @@ impl CanvasTool for MeasureTool<'_> {
         if !closes && !repeats && self.view.points.len() < measure::MAX_POINTS {
             self.view.points.push(point);
         }
-        let finishes = closes || matches!(self.tool, Tool::Distance | Tool::Calibrate) && self.view.points.len() == 2;
+        let finishes = closes || matches!(self.tool, Tool::Distance | Tool::Calibrate | Tool::Align) && self.view.points.len() == 2;
         if finishes || pointer.clicks == 2 && matches!(self.tool, Tool::Perimeter | Tool::Area) && !self.view.points.is_empty() {
             self.finish(page);
         }
@@ -573,6 +587,13 @@ impl CanvasTool for MeasureTool<'_> {
 }
 
 fn finish(state: &mut MeasureView, pending: &mut Option<Edit>, doc: &Document, page: usize, tool: Tool, author: &str, units: crate::units::Unit) {
+    if tool == Tool::Align {
+        if let Ok(points) = <[Point; 2]>::try_from(state.points.as_slice()) {
+            state.aligned = Some((page, points));
+        }
+        state.cancel();
+        return;
+    }
     if tool == Tool::Calibrate {
         if let [a, b] = state.points.as_slice() {
             let a = doc.measurement_to_view(page, *a);

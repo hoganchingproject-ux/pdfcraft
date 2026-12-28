@@ -35,7 +35,13 @@ use hayro::{RenderSettings, render_into};
 
 use crate::{Pixels, ReadingColors};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod kept;
 mod pool;
+#[cfg(not(target_arch = "wasm32"))]
+mod recordings;
+#[cfg(not(target_arch = "wasm32"))]
+pub use kept::{clear_kept_drawings, keep_drawings_in, keep_notes, kept_drawings_size, kept_notes};
 
 use pool::lock;
 #[cfg(test)]
@@ -390,16 +396,107 @@ pub fn device_pixels(pt: f32, scale: f32) -> u32 {
     if px.is_finite() { px.ceil().max(1.0) as u32 } else { 1 }
 }
 
-/// Render one page with a caller-owned parser and cache. Panics inside the renderer are caught
-/// and reported as `Err((message, panicked))`.
+/// Extra threads for one whole-page render. One render holds them at a time: the pool already draws
+/// several pages at once, and threads for each of them would only compete for the same cores. The
+/// others render as they would without, and the pixels are the same either way.
+struct PageThreads(u16);
+
+impl PageThreads {
+    /// More than two gain nothing here: the calling thread still reads the whole page itself.
+    const FROM_CONTENT: u16 = 2;
+    /// A recording is drawn in strips that need nothing of each other.
+    const FROM_RECORDING: u16 = 3;
+
+    fn take(count: u16) -> Self {
+        // Fewer cores are busy with the pool's own workers and the window.
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let free = !cfg!(target_arch = "wasm32") && cores >= 4 && !PAGE_THREADS_TAKEN.swap(true, Ordering::AcqRel);
+        Self(if free { count } else { 0 })
+    }
+}
+
+impl Drop for PageThreads {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            PAGE_THREADS_TAKEN.store(false, Ordering::Release);
+        }
+    }
+}
+
+static PAGE_THREADS_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A picture's size and pixels, or a text layer.
 type Output = (u32, u32, Pixels, Option<Arc<crate::text::PageText>>);
 
+/// The recordings a render may use or add to.
+#[cfg(not(target_arch = "wasm32"))]
+struct SharedRecordings<'r> {
+    recordings: &'r recordings::Recordings,
+    /// Set once the page is no longer wanted at all, which ends reading it.
+    abandoned: &'r Arc<AtomicBool>,
+    /// Whether this render no longer is, which ends it, and waiting for another worker's read.
+    stop: &'r (dyn Fn() -> bool + Sync),
+    /// Draw nothing but a picture kept from an earlier time.
+    kept_only: bool,
+}
+#[cfg(target_arch = "wasm32")]
+type SharedRecordings<'r> = std::convert::Infallible;
+
+/// What has been read of a document's heavy pages: every [`PageRenderer`] given it draws them from
+/// that, so a zoom or a scroll doesn't read the page again ([`PageRenderer::render_shared`]). From
+/// [`RenderPool::shared_pages`], which keeps it for the document's next version too.
+#[derive(Clone)]
+pub struct SharedPages {
+    bytes: Arc<Vec<u8>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    recordings: Arc<recordings::Recordings>,
+}
+
+impl SharedPages {
+    /// Whether a small part of the page is drawn quickly, as far as has been seen: not when each part has to read a
+    /// heavy page from its start.
+    pub fn draws_parts_quickly(&self, page: usize) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.recordings.quick_in_parts(page);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _never_recorded = page;
+            false
+        }
+    }
+
+    /// Whether the page is one that takes long to draw, as far as has been seen.
+    pub fn is_heavy(&self, page: usize) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.recordings.has(page);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _never_recorded = page;
+            false
+        }
+    }
+
+    /// For drawing each part of the document's pages once, such as an export in tiles: what was
+    /// drawn isn't kept for a next time.
+    pub fn for_export(bytes: Arc<Vec<u8>>) -> Self {
+        Self {
+            bytes,
+            #[cfg(not(target_arch = "wasm32"))]
+            recordings: Arc::new(recordings::Recordings::without_pictures()),
+        }
+    }
+}
+
+/// Render one page with a caller-owned parser and cache. Panics inside the renderer are caught
+/// and reported as `Err((message, panicked))`. A heavy page is drawn from the recording
+/// that is `shared`, or made for it.
 fn render_page<'a>(
     pdf: &'a Pdf,
     cache: &RenderCache<'a>,
     settings: &InterpreterSettings,
     config: &RenderConfig,
     req: RenderRequest,
+    shared: Option<SharedRecordings<'_>>,
 ) -> Result<Output, (String, bool)> {
     // Print previews share the viewer pool, but must use the output font policy and the layers
     // as they print (`print_layers`). Keep the caller's cancellation/warning hooks and annotation
@@ -428,8 +525,23 @@ fn render_page<'a>(
     };
     let reading = request_reading(config, &req);
     if req.kind == RequestKind::Text {
-        return match catch_unwind(AssertUnwindSafe(|| crate::text::extract_page(pdf, req.page, settings))) {
-            Ok(Some(t)) => Ok((0, 0, Pixels::default(), Some(Arc::new(t)))),
+        let read = || {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let (Some(shared), Some(page)) = (shared.as_ref().filter(|_| !print), pdf.pages().get(req.page)) {
+                if let Some(text) = shared.text(req.page, page, cache, config, settings) {
+                    return Some(text);
+                }
+                let (text, content_only) = crate::text::extract_page_noting_annotations(pdf, req.page, settings);
+                let text = Arc::new(text?);
+                if content_only {
+                    shared.keep_text(page, config, &text);
+                }
+                return Some(text);
+            }
+            crate::text::extract_page(pdf, req.page, settings).map(Arc::new)
+        };
+        return match catch_unwind(AssertUnwindSafe(read)) {
+            Ok(Some(t)) => Ok((0, 0, Pixels::default(), Some(t))),
             Ok(None) => Err((format!("page {} does not exist", req.page.saturating_add(1)), false)),
             Err(panic) => Err((format!("text extraction crashed on page {}: {}", req.page.saturating_add(1), panic_message(&panic)), true)),
         };
@@ -448,7 +560,7 @@ fn render_page<'a>(
             None => ([255; 4], None),
         };
         let background = if config.transparent { [0; 4] } else { background };
-        let options = match req.tile {
+        let mut options = match req.tile {
             // Tiles are bounded by construction, so the page itself may be arbitrarily large.
             Some(t) => {
                 let scale = req.scale.clamp(0.01, 400.0);
@@ -506,10 +618,73 @@ fn render_page<'a>(
         preview_settings.preview = req.preview;
         // A print preview shows what prints, and printing is not the View event.
         preview_settings.view_auto_state &= req.tag & PRINT_TAG == 0;
-        shared_raster::render_into(page, cache, &preview_settings, &options, pixels.bytes_mut()).map_err(|error| match error {
+        let failed = |error| match error {
             shared_raster::Error::BackendPanic => (format!("renderer crashed on page {}", req.page.saturating_add(1)), true),
             other => (other.to_string(), false),
-        })?;
+        };
+        // A print preview has settings of its own, so its content reads differently.
+        #[cfg(not(target_arch = "wasm32"))]
+        let shared = shared.as_ref().filter(|_| !print);
+        #[cfg(not(target_arch = "wasm32"))]
+        if req.tile.is_none()
+            && !req.preview
+            && let Some(s) = shared
+            && let Some((over, picture)) = s.recordings.kept_before(req.page, page, cache, (config, &preview_settings), &options, s.abandoned)
+        {
+            let from = shared_raster::Recorded { part: shared_raster::RecordedPart::Over(&picture), stop: s.stop };
+            shared_raster::render_recording_into(page, &over.recording, &from, cache, &preview_settings, &options, pixels.bytes_mut())
+                .map_err(failed)?;
+            over.warn(&preview_settings);
+            return Ok((w, h, pixels, None));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if shared.is_some_and(|s| s.kept_only) {
+            return Err(("no picture is kept".into(), false));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let recorded = match shared {
+            Some(s) => s.recordings.get(req.page, page, cache, (config, &preview_settings), s.abandoned, s.stop).map_err(failed)?,
+            None => None,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(recorded) = recorded {
+            let threads = req.tile.is_none().then(|| PageThreads::take(PageThreads::FROM_RECORDING));
+            options.threads = threads.as_ref().map_or(0, |t| t.0);
+            let stop = shared.map_or(&(|| false) as &(dyn Fn() -> bool + Sync), |s| s.stop);
+            let draw = |part, pixels: &mut Pixels| {
+                let from = shared_raster::Recorded { part, stop };
+                shared_raster::render_recording_into(page, &recorded.recording, &from, cache, &preview_settings, &options, pixels.bytes_mut())
+            };
+            let place = shared.and_then(|s| Some((s.recordings.pictures.as_ref()?, recorded.picture_of(&options, req.preview)?)));
+            let content = match place {
+                Some((pictures, of)) => {
+                    // A part of a page is drawn quickly, and hardly ever the same part again.
+                    let on_disk = req.tile.is_none() && !req.preview && shared.is_some_and(|s| s.recordings.as_opened) && !pdf.is_encrypted();
+                    match pictures.get(&of, on_disk) {
+                        Some(content) => Some(content),
+                        None => {
+                            let started = std::time::Instant::now();
+                            draw(shared_raster::RecordedPart::Content, &mut pixels).map_err(failed)?;
+                            let slow = started.elapsed() >= recordings::WORTH_KEEPING;
+                            let picture = pictures.keep(of.clone(), [w, h], pixels.bytes_mut());
+                            if let Some(picture) = picture.as_ref().filter(|_| on_disk && slow) {
+                                kept::keep_picture(&of, picture);
+                            }
+                            picture
+                        }
+                    }
+                }
+                None => None,
+            };
+            let part = content.as_deref().map_or(shared_raster::RecordedPart::Whole, shared_raster::RecordedPart::Over);
+            draw(part, &mut pixels).map_err(failed)?;
+            recorded.warn(&preview_settings);
+            return Ok((w, h, pixels, None));
+        }
+        // A tile shows little of a heavy page, so nearly all its time goes to reading the page.
+        let threads = req.tile.is_none().then(|| PageThreads::take(PageThreads::FROM_CONTENT));
+        options.threads = threads.as_ref().map_or(0, |t| t.0);
+        shared_raster::render_into(page, cache, &preview_settings, &options, pixels.bytes_mut()).map_err(failed)?;
         Ok((w, h, pixels, None))
     }));
     match result {
@@ -564,7 +739,7 @@ fn take_warnings(warnings: &Mutex<Vec<RenderWarning>>) -> Vec<RenderWarning> {
     std::mem::take(&mut *lock(warnings))
 }
 
-/// A single-threaded renderer over one parsed document (used by the CLI and tests).
+/// A renderer over one parsed document, for one caller at a time (used by the CLI and tests).
 pub struct PageRenderer {
     bytes: Arc<Vec<u8>>,
     config: RenderConfig,
@@ -600,6 +775,59 @@ impl PageRenderer {
 
     /// Render one page. Never panics.
     pub fn render(&mut self, req: RenderRequest) -> RenderedPage {
+        self.render_from(req, None)
+    }
+
+    /// [`Self::render`] from what is `shared` of the document's pages, reading a heavy page for the
+    /// others when nothing has yet. It ends with an error once `stop` says that the picture is no longer
+    /// wanted, except reading a page, which the next picture needs too. `shared` of other bytes than this renderer's is left alone.
+    pub fn render_shared(&mut self, req: RenderRequest, shared: &SharedPages, stop: &(dyn Fn() -> bool + Sync)) -> RenderedPage {
+        if !Arc::ptr_eq(&self.bytes, &shared.bytes) {
+            return self.render(req);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _no_threads_to_share_with = stop;
+            self.render(req)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.render_shared_or_kept(req, shared, stop, false)
+        }
+    }
+
+    /// [`Self::render_shared`] of a whole page when a picture of it at this very size is kept from an earlier
+    /// time the document was open and the page isn't read yet; `None` at once when there is none.
+    pub fn render_kept(&mut self, req: RenderRequest, shared: &SharedPages, stop: &(dyn Fn() -> bool + Sync)) -> Option<RenderedPage> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _nothing_is_kept = (req, shared, stop);
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let here = Arc::ptr_eq(&self.bytes, &shared.bytes);
+            here.then(|| self.render_shared_or_kept(req, shared, stop, true)).filter(|out| out.error.is_none())
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_shared_or_kept(&mut self, req: RenderRequest, shared: &SharedPages, stop: &(dyn Fn() -> bool + Sync), kept_only: bool) -> RenderedPage {
+        // The page is read to its end whatever becomes of this render: the next one needs it.
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let out = self.render_from(req, Some(SharedRecordings { recordings: &shared.recordings, abandoned: &abandoned, stop, kept_only }));
+        // Shown by a picture from an earlier time: read it now, for the zoom that comes next.
+        if req.kind == RequestKind::Pixels
+            && out.error.is_none()
+            && shared.recordings.has(req.page)
+            && !shared.recordings.known(req.page, &self.config)
+        {
+            read_ahead(shared.clone(), self.config.clone(), req.page);
+        }
+        out
+    }
+
+    fn render_from(&mut self, req: RenderRequest, shared: Option<SharedRecordings<'_>>) -> RenderedPage {
         let start = Stopwatch::start();
         if self.pdf.is_ok() {
             self.stats.render_requests += 1;
@@ -621,13 +849,33 @@ impl PageRenderer {
         let cache = RenderCache::new();
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let settings = warning_settings(&self.settings, warnings.clone());
-        let r = render_page(pdf, &cache, &settings, &self.config, req);
+        let r = render_page(pdf, &cache, &settings, &self.config, req, shared);
         let warnings = take_warnings(&warnings);
         if matches!(r, Err((_, true))) {
             self.pdf = load(&self.bytes, self.config.password.as_deref());
             self.stats.parser_builds += 1;
         }
         finish(req, start, r, warnings)
+    }
+}
+
+/// Read `page` for `shared` on a thread of its own.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_ahead(shared: SharedPages, config: RenderConfig, page: usize) {
+    let read = move || {
+        let Some(pdf) = parse(&shared.bytes, config.password.as_deref()) else { return };
+        let settings = config.settings();
+        let read = catch_unwind(AssertUnwindSafe(|| {
+            let cache = RenderCache::new();
+            let page_of = pdf.pages().get(page)?;
+            shared.recordings.get(page, page_of, &cache, (&config, &settings), &Arc::default(), &|| false).ok()
+        }));
+        if read.is_err() {
+            log::warn!("page {} could not be read ahead", page.saturating_add(1));
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("pdfcraft-read".into()).spawn(read) {
+        log::debug!("page {} is read when it is drawn: {e}", page.saturating_add(1));
     }
 }
 

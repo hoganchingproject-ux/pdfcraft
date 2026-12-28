@@ -1,3 +1,4 @@
+use super::blocks::Line;
 use super::device::{DIRECTION_TOLERANCE, Drawn, WORD_GAP};
 use super::order::{
     NONE, REDRAW_CANDIDATES, Run, SAME_LINE_GAP, Scratch, Seg, fingerprint, ink_of, is_script_on, mark_barcode_rows, measure_cluster_gaps,
@@ -482,102 +483,10 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
         }
     }
 
-    // 2. Blocks.
-    let mut by_top: Vec<usize> = (0..segs.len()).collect();
-    by_top.sort_by(|a, b| segs[*a].bbox[1].total_cmp(&segs[*b].bbox[1]));
-    let mut blocks: Vec<(Vec<usize>, [f32; 4])> = Vec::new();
-    for si in by_top {
-        let s = &segs[si];
-        let target = blocks.iter().position(|(members, bb)| {
-            let Some(&m) = members.last() else { return false };
-            let last = &segs[m];
-            let vgap = s.bbox[1] - last.bbox[3];
-            let overlap = s.bbox[2].min(bb[2]) - s.bbox[0].max(bb[0]);
-            let minw = (s.bbox[2] - s.bbox[0]).min(bb[2] - bb[0]).max(1.0);
-            vgap > -last.h * 0.5
-                && vgap < last.h.max(s.h) * 1.1
-                && overlap > minw * 0.3
-                && (last.h / s.h - 1.0).abs() < 0.6
-                && last.barcode == s.barcode
-        });
-        match target {
-            Some(b) => {
-                blocks[b].0.push(si);
-                let bb = s.bbox;
-                union(&mut blocks[b].1, &bb);
-            }
-            None => blocks.push((vec![si], s.bbox)),
-        }
-    }
-
-    // 3. Block order.
-    // A barcode drawn with a font is a picture, not text to read: it comes after the page's text
-    // and does not hold up the column beside it.
-    let (mut remaining, barcodes): (Vec<usize>, Vec<usize>) =
-        (0..blocks.len()).partition(|&b| blocks[b].0.first().and_then(|&s| segs.get(s)).is_none_or(|s| !s.barcode));
-    let mut block_order: Vec<usize> = Vec::with_capacity(blocks.len());
-    // A block to the left of `cb` that shares at least half the height of the shorter one: it reads first.
-    let beside_left = |cb: &[f32; 4], lb: &[f32; 4]| {
-        let v = lb[3].min(cb[3]) - lb[1].max(cb[1]);
-        lb[2] <= cb[0] + 1.0 && v > 0.5 * (lb[3] - lb[1]).min(cb[3] - cb[1])
-    };
-    // The box of a block's first line. Every block is created with one segment, so the block's own box is a fallback
-    // that is never used.
-    let first_line = |b: usize| blocks[b].0.first().and_then(|&s| segs.get(s)).map_or(blocks[b].1, |s| s.bbox);
-    while let Some(&top) = remaining.iter().min_by(|a, b| blocks[**a].1[1].total_cmp(&blocks[**b].1[1])) {
-        // A column goes on past a paragraph gap (#3658): the nearest block below the one just read that overlaps it
-        // horizontally comes next, if the gap above it is at most two and a half heights of the last line read (a
-        // footer, a footnote or a caption under a figure is further) and no other unread block
-        // - sits above it in its own horizontal span (the rest of a column above a full-width heading or footnote),
-        // - is beside it on its left, or
-        // - shares its first line: their first lines overlap by at least 30% of the taller one (a table or form row,
-        //   which reads across, even with labels and values in different sizes or on shifted baselines; a line that
-        //   only touches it, or a small superscript or footnote marker, is not a row).
-        let next_in_column = block_order.last().and_then(|&prev| {
-            let pb = blocks[prev].1;
-            // The gap is measured in the height of the block's last line, which borders it.
-            let pl = blocks[prev].0.last().and_then(|&s| segs.get(s)).map_or(pb, |s| s.bbox);
-            let tol = (pl[3] - pl[1]).max(0.1) * 0.5;
-            let c = remaining
-                .iter()
-                .copied()
-                .filter(|&c| {
-                    let cb = blocks[c].1;
-                    let overlap = cb[2].min(pb[2]) - cb[0].max(pb[0]);
-                    let minw = (cb[2] - cb[0]).min(pb[2] - pb[0]).max(1.0);
-                    cb[1] >= pb[3] - tol && overlap > minw * 0.3
-                })
-                .min_by(|a, b| blocks[*a].1[1].total_cmp(&blocks[*b].1[1]))?;
-            let cb = blocks[c].1;
-            if cb[1] - pb[3] >= tol * 5.0 {
-                return None;
-            }
-            let cl = first_line(c);
-            let blocked = remaining.iter().any(|&r| {
-                if r == c {
-                    return false;
-                }
-                let rb = blocks[r].1;
-                let rl = first_line(r);
-                let shared = rl[3].min(cl[3]) - rl[1].max(cl[1]);
-                let row = shared > 0.3 * (rl[3] - rl[1]).max(cl[3] - cl[1]);
-                (rb[1] < cb[1] && rb[2].min(cb[2]) > rb[0].max(cb[0])) || beside_left(&cb, &rb) || row
-            });
-            (!blocked).then_some(c)
-        });
-        let pick = next_in_column.unwrap_or_else(|| {
-            let tb = blocks[top].1;
-            remaining
-                .iter()
-                .copied()
-                .filter(|c| beside_left(&tb, &blocks[*c].1))
-                .min_by(|a, b| blocks[*a].1[0].total_cmp(&blocks[*b].1[0]))
-                .unwrap_or(top)
-        });
-        remaining.retain(|r| *r != pick);
-        block_order.push(pick);
-    }
-    block_order.extend(barcodes);
+    // 2. Blocks. 3. Block order.
+    let lines: Vec<Line> = segs.iter().map(|s| Line { bbox: s.bbox, h: s.h, barcode: s.barcode }).collect();
+    let blocks = super::blocks::blocks(&lines);
+    let block_order = super::blocks::reading_order(&lines, &blocks);
 
     // 4. Emit each segment in block order. Its glyphs are placed here, into scratch that every segment reuses, and
     // appended straight to the output. Blocks and their order use only segment boxes, so placement can wait until now.

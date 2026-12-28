@@ -2068,7 +2068,7 @@ dependencies = [
 [[package]]
 name = "craft-pdf"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=7c33613bb36839aa0d4a471174e29d14babd4b26#7c33613bb36839aa0d4a471174e29d14babd4b26"
+source = "git+https://github.com/hoganchingproject-ux/craft-libs?rev=69f59e60bcb82a46bcb3988100f1ccf91c95d6ff#69f59e60bcb82a46bcb3988100f1ccf91c95d6ff"
 dependencies = [
  "aes",
  "bytemuck",
@@ -2297,7 +2297,7 @@ dependencies = [
 [[package]]
 name = "craft-stream-codecs"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=7c33613bb36839aa0d4a471174e29d14babd4b26#7c33613bb36839aa0d4a471174e29d14babd4b26"
+source = "git+https://github.com/hoganchingproject-ux/craft-libs?rev=69f59e60bcb82a46bcb3988100f1ccf91c95d6ff#69f59e60bcb82a46bcb3988100f1ccf91c95d6ff"
 dependencies = [
  "fax",
  "hayro-ccitt",
@@ -4305,7 +4305,7 @@ dependencies = [
 [[package]]
 name = "hayro"
 version = "0.7.1"
-source = "git+https://github.com/storytold/craft-libs?rev=7c33613bb36839aa0d4a471174e29d14babd4b26#7c33613bb36839aa0d4a471174e29d14babd4b26"
+source = "git+https://github.com/hoganchingproject-ux/craft-libs?rev=69f59e60bcb82a46bcb3988100f1ccf91c95d6ff#69f59e60bcb82a46bcb3988100f1ccf91c95d6ff"
 dependencies = [
  "bytemuck",
  "hayro-interpret",
@@ -4325,7 +4325,7 @@ checksum = "9f4d0e94ddd48749f06bbe4e5389fb9799a0c45bcaf00495042076ef05e3241a"
 [[package]]
 name = "hayro-cmap"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=7c33613bb36839aa0d4a471174e29d14babd4b26#7c33613bb36839aa0d4a471174e29d14babd4b26"
+source = "git+https://github.com/hoganchingproject-ux/craft-libs?rev=69f59e60bcb82a46bcb3988100f1ccf91c95d6ff#69f59e60bcb82a46bcb3988100f1ccf91c95d6ff"
 dependencies = [
  "brotli 8.0.4",
  "hayro-postscript",
@@ -4334,7 +4334,7 @@ dependencies = [
 [[package]]
 name = "hayro-interpret"
 version = "0.7.0"
-source = "git+https://github.com/storytold/craft-libs?rev=7c33613bb36839aa0d4a471174e29d14babd4b26#7c33613bb36839aa0d4a471174e29d14babd4b26"
+source = "git+https://github.com/hoganchingproject-ux/craft-libs?rev=69f59e60bcb82a46bcb3988100f1ccf91c95d6ff#69f59e60bcb82a46bcb3988100f1ccf91c95d6ff"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
@@ -4352,7 +4352,7 @@ dependencies = [
 [[package]]
 name = "hayro-jbig2"
 version = "0.3.0"
-source = "git+https://github.com/storytold/craft-libs?rev=7c33613bb36839aa0d4a471174e29d14babd4b26#7c33613bb36839aa0d4a471174e29d14babd4b26"
+source = "git+https://github.com/hoganchingproject-ux/craft-libs?rev=69f59e60bcb82a46bcb3988100f1ccf91c95d6ff#69f59e60bcb82a46bcb3988100f1ccf91c95d6ff"
 dependencies = [
  "fearless_simd",
  "hayro-ccitt",
@@ -4370,12 +4370,12 @@ dependencies = [
 [[package]]
 name = "hayro-postscript"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=7c33613bb36839aa0d4a471174e29d14babd4b26#7c33613bb36839aa0d4a471174e29d14babd4b26"
+source = "git+https://github.com/hoganchingproject-ux/craft-libs?rev=69f59e60bcb82a46bcb3988100f1ccf91c95d6ff#69f59e60bcb82a46bcb3988100f1ccf91c95d6ff"
 
 [[package]]
 name = "hayro-syntax"
 version = "0.7.2"
-source = "git+https://github.com/storytold/craft-libs?rev=7c33613bb36839aa0d4a471174e29d14babd4b26#7c33613bb36839aa0d4a471174e29d14babd4b26"
+source = "git+https://github.com/hoganchingproject-ux/craft-libs?rev=69f59e60bcb82a46bcb3988100f1ccf91c95d6ff#69f59e60bcb82a46bcb3988100f1ccf91c95d6ff"
 dependencies = [
  "flate2",
  "hayro-ccitt",
@@ -6284,6 +6284,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ordered-channel"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95be4d57809897b5a7539fc15a7dfe0e84141bc3dfaa2e9b1b27caa90acf61ab"
+dependencies = [
+ "crossbeam-channel",
+]
+
+[[package]]
 name = "ordered-float"
 version = "5.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6859,6 +6868,7 @@ version = "0.23.1"
 dependencies = [
  "bytemuck",
  "craft-pdf",
+ "crc32fast",
  "flate2",
  "getrandom 0.4.3",
  "hayro",
@@ -9301,6 +9311,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "thread_local"
+version = "1.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "tiff"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9900,9 +9919,13 @@ name = "vello_cpu"
 version = "0.0.8"
 dependencies = [
  "bytemuck",
+ "crossbeam-channel",
  "glifo 0.1.1",
  "hashbrown 0.17.1",
+ "ordered-channel",
  "png 0.18.1",
+ "rayon",
+ "thread_local",
  "vello_common 0.0.8",
 ]
 

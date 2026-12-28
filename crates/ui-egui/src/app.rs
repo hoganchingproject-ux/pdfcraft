@@ -386,6 +386,8 @@ impl PdfCraftApp {
             recent_view: craft::ui::shell::RecentView::List,
             recent_sort: craft::ui::shell::RecentSort::Opened,
             reopen_last_session: false,
+            keep_drawings: true,
+            drawings_dir: None,
             restore_last_view: true,
             last_views: Vec::new(),
             last_session: Default::default(),
@@ -476,6 +478,7 @@ impl PdfCraftApp {
             compare_old: None,
             compare_pages: String::new(),
             compare: None,
+            overlay: Default::default(),
             js_console: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             script_pending: None,
@@ -850,6 +853,10 @@ impl eframe::App for PdfCraftApp {
         let ctx = ui.ctx().clone();
         let scope = self.agent_scope();
         crate::agent_scope::confine(scope.as_ref(), || self.guarded_frame(&ctx, |app| app.ui_unguarded(ui)));
+        if self.views.is_empty() {
+            crate::canvas::ahead::forget(&ctx);
+            crate::canvas::tiles::forget(&ctx);
+        }
         self.settle_agent_input(&ctx);
         self.end_ui();
         if !self.frame_panicked

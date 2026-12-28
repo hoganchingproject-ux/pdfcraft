@@ -281,6 +281,17 @@ fn surface_limits_preserve_other_requirements_and_never_overrequest() {
 }
 
 #[test]
+fn the_device_asks_for_fewer_bindings_than_wgpu_offers() {
+    // Issue #5355: Direct3D 12 allocates a descriptor for every binding the device may hold.
+    let offered = eframe::wgpu::Limits::default();
+    assert!(offered.max_non_sampler_bindings > super::MAX_NON_SAMPLER_BINDINGS);
+    let asked = super::binding_limits(offered.clone());
+    assert_eq!(asked, eframe::wgpu::Limits { max_non_sampler_bindings: super::MAX_NON_SAMPLER_BINDINGS, ..offered });
+    let few = eframe::wgpu::Limits { max_non_sampler_bindings: 4096, ..eframe::wgpu::Limits::default() };
+    assert_eq!(super::binding_limits(few.clone()), few, "an adapter that offers fewer keeps its number");
+}
+
+#[test]
 fn surface_limits_fit_v3d_shader_variable_limit() {
     // Issue #2383: V3D supports 15 variables, below the default request of 16.
     let required = eframe::wgpu::Limits::default();

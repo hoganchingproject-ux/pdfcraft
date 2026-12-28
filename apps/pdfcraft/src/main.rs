@@ -787,6 +787,7 @@ fn app_creator<'a>(
         let settings = pdfcraft_ui_egui::settings::open();
         app.apply_settings(settings.get());
         app.attach_settings(settings);
+        app.keep_drawings_in(pdfcraft_ui_egui::settings::drawings_dir());
         #[cfg(target_os = "windows")]
         if let Some(window) = cc.winit_window() {
             window_placement::restore(window, cc.storage, cc.egui_ctx.zoom_factor());
@@ -985,7 +986,8 @@ fn configure_gpu(native: &mut eframe::NativeOptions) {
     let device_descriptor = std::sync::Arc::clone(&setup.device_descriptor);
     setup.device_descriptor = std::sync::Arc::new(move |adapter| {
         let mut descriptor = device_descriptor(adapter);
-        descriptor.required_limits = surface_texture_limits(descriptor.required_limits, &adapter.limits());
+        descriptor.required_limits = binding_limits(surface_texture_limits(descriptor.required_limits, &adapter.limits()));
+        descriptor.memory_hints = MEMORY_HINTS;
         descriptor
     });
     let power_chosen = std::env::var_os("WGPU_POWER_PREF").is_some();
@@ -1071,6 +1073,22 @@ fn dx12_presentation(asked: Option<eframe::wgpu::Dx12SwapchainKind>) -> eframe::
 fn surface_texture_limits(mut required: eframe::wgpu::Limits, supported: &eframe::wgpu::Limits) -> eframe::wgpu::Limits {
     required = required.or_worse_values_from(supported);
     required.max_texture_dimension_2d = supported.max_texture_dimension_2d;
+    required
+}
+
+/// The most bindings (a texture view, a buffer) the device keeps live at once; each texture egui
+/// draws holds one. Direct3D 12 sets aside room for this many when the device is created, and
+/// wgpu's default is a million (issue #5355).
+const MAX_NON_SAMPLER_BINDINGS: u32 = 65_536;
+
+/// How the device sizes the blocks it allocates from (Direct3D 12 and Vulkan). wgpu's default
+/// starts with 128 MiB for GPU memory and 64 MiB for uploads, nearly empty; this one starts with 8
+/// and 4 MiB and grows as they fill (issue #5400).
+const MEMORY_HINTS: eframe::wgpu::MemoryHints = eframe::wgpu::MemoryHints::MemoryUsage;
+
+/// `required` with at most [`MAX_NON_SAMPLER_BINDINGS`] live bindings.
+fn binding_limits(mut required: eframe::wgpu::Limits) -> eframe::wgpu::Limits {
+    required.max_non_sampler_bindings = required.max_non_sampler_bindings.min(MAX_NON_SAMPLER_BINDINGS);
     required
 }
 

@@ -881,3 +881,20 @@ fn listing_angles_without_a_scale_walks_the_page_tree_once() {
     // The public lookup still finds its page.
     assert_eq!(scale_at(&d, 0, [100.0, 100.0]).unwrap().unit, "in");
 }
+
+/// A column on a grid crossing has corners nearer to the pointer than the crossing, and beams run
+/// beside the lines: the lines that reach furthest are the grid's, dashed as they are.
+#[test]
+fn a_grid_crossing_is_found_among_the_edges_around_it() {
+    let mut content = String::new();
+    for i in 0..60 {
+        let t = 20.0 + 10.0 * f64::from(i);
+        content += &format!("{t} 300 m {} 300 l S 300 {t} m 300 {} l S ", t + 7.0, t + 7.0);
+    }
+    content += "100 296 m 500 296 l S 100 304 m 500 304 l S 296 100 m 296 500 l S 292 292 16 16 re S 400 20 m 420 600 l S";
+    let d = fixture(&content, "", &[]);
+    let geometry = crate::snap::geometry(&d, 0).unwrap();
+    assert_eq!(geometry.grid_crossing([294.0, 305.0], 8.0), Some([300.0, 300.0]));
+    assert_eq!(geometry.grid_crossing([350.0, 300.0], 8.0), None, "one line only");
+    assert_eq!(geometry.grid_crossing([300.0, 700.0], 8.0), None, "past both");
+}

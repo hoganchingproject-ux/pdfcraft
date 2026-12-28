@@ -166,6 +166,7 @@ pub use tools::forms_ui;
 use tools::link_ui;
 use tools::measure_ui;
 use tools::object_ui;
+pub use tools::overlay_ui;
 pub use tools::prepare;
 use tools::redact_ui;
 use tools::sign_ui;
@@ -476,6 +477,11 @@ pub struct PdfCraftApp {
     pub recent_sort: craft::ui::shell::RecentSort,
     /// Preferences: reopen the files that were open when PdfCraft last closed (#442).
     pub reopen_last_session: bool,
+    /// Preferences: keep what was read and drawn of heavy drawings on this computer, so they open faster next
+    /// time. On by default.
+    pub keep_drawings: bool,
+    /// Where they are kept; `None` keeps nothing, whatever the preference (tests, the web).
+    pub(crate) drawings_dir: Option<std::path::PathBuf>,
     /// Restore last view settings when reopening documents (Preferences ▸ Documents and view;
     /// #1767): the page, zoom and page display a file was last shown with. On by default.
     pub restore_last_view: bool,
@@ -677,6 +683,8 @@ pub struct PdfCraftApp {
     /// The Compare Files dialog's Pages field: the new file's pages to compare, empty for all.
     pub compare_pages: String,
     pub compare: Option<compare_ui::CompareState>,
+    /// Overlay drawings: the two drawings and how they are lined up.
+    pub overlay: overlay_ui::OverlayState,
     /// The JavaScript console.
     pub js_console: js_ui::JsConsole,
     #[cfg(not(target_arch = "wasm32"))]

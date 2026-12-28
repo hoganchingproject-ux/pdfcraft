@@ -3,21 +3,35 @@
 
 use crate::Level;
 use crate::dispatch::multi_threaded::{
-    CoarseTask, CoarseTaskSender, CoarseTaskType, RenderTask, RenderTaskType,
+    CoarseTask, CoarseTaskType, RenderTask, RenderTaskType, SceneState,
 };
+use alloc::sync::Arc;
 use std::vec::Vec;
 use vello_common::clip::PathDataRef;
 use vello_common::strip_generator::{GenerationMode, StripGenerator, StripStorage};
+
+/// PdfCraft patch (2): coverage values a worker takes from the scene's budget at a time.
+const COVERAGE_BLOCK: usize = 1 << 20;
 
 #[derive(Debug)]
 pub(crate) struct Worker {
     strip_generator: StripGenerator,
     strip_storage: StripStorage,
     thread_id: u8,
+    /// PdfCraft patch (2): the scene's coverage budget, shared by its workers.
+    scene: Arc<SceneState>,
+    /// PdfCraft patch (2): the coverage values this worker has taken from that budget.
+    granted: usize,
 }
 
 impl Worker {
-    pub(crate) fn new(width: u16, height: u16, thread_id: u8, level: Level) -> Self {
+    pub(crate) fn new(
+        width: u16,
+        height: u16,
+        thread_id: u8,
+        level: Level,
+        scene: Arc<SceneState>,
+    ) -> Self {
         let strip_generator = StripGenerator::new(width, height, level);
         let strip_storage = StripStorage::default();
 
@@ -25,7 +39,34 @@ impl Worker {
             strip_generator,
             strip_storage,
             thread_id,
+            scene,
+            granted: 0,
         }
+    }
+
+    /// PdfCraft patch (2): whether the scene has room for the coverage of one more path (at most
+    /// the whole surface, twice to be safe, as in the single-threaded dispatcher). The room is
+    /// taken from the budget before the path is drawn, so the workers together never store more
+    /// than the limit. Once there is none, the path and every later one are left out.
+    fn room_for_path(&mut self) -> bool {
+        if self.scene.coverage_full() {
+            return false;
+        }
+        let surface =
+            usize::from(self.strip_generator.width()) * usize::from(self.strip_generator.height());
+        let needed = surface.saturating_mul(2);
+        if self.strip_storage.alphas.len().saturating_add(needed) <= self.granted {
+            return true;
+        }
+        // Taken in blocks, so that small paths rarely touch the shared counter.
+        for amount in [needed.max(COVERAGE_BLOCK), needed] {
+            if self.scene.reserve_coverage(amount) {
+                self.granted = self.granted.saturating_add(amount);
+                return true;
+            }
+        }
+        self.scene.set_coverage_full();
+        false
     }
 
     pub(crate) fn init(&mut self, alphas: Vec<u8>) {
@@ -38,18 +79,14 @@ impl Worker {
 
     pub(crate) fn reset(&mut self) {
         self.strip_generator.reset();
+        self.granted = 0;
     }
 
-    pub(crate) fn run_render_task(
-        &mut self,
-        mut render_task: RenderTask,
-        result_sender: &mut CoarseTaskSender,
-    ) {
+    pub(crate) fn run_render_task(&mut self, mut render_task: RenderTask) -> CoarseTask {
         let num_tasks = render_task.allocation_group.render_tasks.len();
         self.strip_storage.strips.clear();
         self.strip_storage
             .set_generation_mode(GenerationMode::Append);
-        let task_idx = render_task.idx;
         let path_clip = render_task.clip_path.as_ref().map(|c| PathDataRef {
             strips: c.strips.as_ref(),
             alphas: c.alphas.as_ref(),
@@ -71,6 +108,9 @@ impl Worker {
                     aliasing_threshold,
                     mask,
                 } => {
+                    if !self.room_for_path() {
+                        continue;
+                    }
                     let start = self.strip_storage.strips.len() as u32;
                     let path = &render_task.allocation_group.path
                         [path_range.start as usize..path_range.end as usize];
@@ -107,6 +147,9 @@ impl Worker {
                     aliasing_threshold,
                     mask,
                 } => {
+                    if !self.room_for_path() {
+                        continue;
+                    }
                     let start = self.strip_storage.strips.len() as u32;
                     let path = &render_task.allocation_group.path
                         [path_range.start as usize..path_range.end as usize];
@@ -142,7 +185,11 @@ impl Worker {
                     fill_rule,
                     aliasing_threshold,
                 } => {
-                    let clip = if let Some((path_range, transform)) = clip_path {
+                    // PdfCraft patch (2): without room for its clip the layer goes unclipped, as
+                    // nothing can be drawn into it any more either.
+                    let clip = if let Some((path_range, transform)) =
+                        clip_path.filter(|_| self.room_for_path())
+                    {
                         let start = self.strip_storage.strips.len() as u32;
                         let path = &render_task.allocation_group.path
                             [path_range.start as usize..path_range.end as usize];
@@ -176,6 +223,8 @@ impl Worker {
                         .coarse_tasks
                         .push(coarse_command);
                 }
+                #[cfg(test)]
+                RenderTaskType::Panic => panic!("asked to by a test"),
                 RenderTaskType::PopLayer => {
                     render_task
                         .allocation_group
@@ -191,11 +240,9 @@ impl Worker {
         );
         render_task.allocation_group.strips = taken_strips;
 
-        let task = CoarseTask {
+        CoarseTask {
             allocation_group: render_task.allocation_group,
-        };
-
-        result_sender.send(task_idx as usize, task).unwrap();
+        }
     }
 
     pub(crate) fn finalize(&mut self) -> Vec<u8> {

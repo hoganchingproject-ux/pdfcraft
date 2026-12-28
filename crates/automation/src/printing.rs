@@ -242,6 +242,7 @@ impl Automation {
             images: a.opt_bool("images")?.unwrap_or(true),
             annotations: a.opt_bool("annotations")?.unwrap_or(false),
             keep_unknown_spots: false,
+            tint: None,
         };
         let id = self.doc(a)?.id;
         let found = self.session.count_colours(id, &pages, &settings);

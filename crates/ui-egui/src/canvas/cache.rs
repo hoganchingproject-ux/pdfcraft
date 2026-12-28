@@ -190,7 +190,7 @@ impl DocView {
             {
                 continue;
             }
-            let (bytes, config, shared) = (doc.display.clone(), config.clone(), shared.clone());
+            let (bytes, config, shared, pages) = (doc.display.clone(), config.clone(), shared.clone(), doc.renderer.shared_pages());
             queue.submit(page, priority, move |cancel| {
                 if cancel.is_cancelled() {
                     return TextOutcome::default();
@@ -198,7 +198,7 @@ impl DocView {
                 let request = RenderRequest { page, kind: RequestKind::Text, scale: 1.0, ..Default::default() };
                 let out = match shared {
                     Some(shared) => shared.render(bytes, config, request),
-                    None => pdfcraft_render::PageRenderer::new(bytes, config).render(request),
+                    None => pdfcraft_render::PageRenderer::new(bytes, config).render_shared(request, &pages, &|| cancel.is_cancelled()),
                 };
                 TextOutcome { cut: out.warnings.contains(&pdfcraft_render::RenderWarning::ContentTruncated), text: out.text, error: out.error }
             });

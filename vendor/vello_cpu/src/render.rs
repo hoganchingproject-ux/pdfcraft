@@ -134,13 +134,8 @@ impl Default for RenderSettings {
     fn default() -> Self {
         Self {
             level: Level::try_detect().unwrap_or(Level::baseline()),
-            #[cfg(feature = "multithreading")]
-            num_threads: (std::thread::available_parallelism()
-                .unwrap()
-                .get()
-                .saturating_sub(1) as u16)
-                .min(8),
-            #[cfg(not(feature = "multithreading"))]
+            // PdfCraft patch (2): threads only where a caller asks for them. With them a scene has
+            // to be flushed before it is rendered, and glyphs and masks are too small to gain.
             num_threads: 0,
             render_mode: RenderMode::OptimizeSpeed,
         }
@@ -585,7 +580,7 @@ impl RenderContext {
 
     /// PdfCraft patch (1): whether paths were left out of the scene because its coverage was
     /// full (a page that paints the same content millions of times over). Cleared by
-    /// [`reset`](Self::reset).
+    /// [`reset`](Self::reset). With threads this is complete once the scene is flushed.
     pub fn coverage_full(&self) -> bool {
         self.dispatcher.coverage_full()
     }

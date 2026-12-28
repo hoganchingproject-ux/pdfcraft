@@ -632,12 +632,16 @@ pub fn import_value(dst: &mut Document, src: &Document, value: &Object) -> Resul
     Ok(held)
 }
 
-/// Page `page` of `src` as a form XObject in `dst` (its content and resources, no annotations),
-/// for backgrounds and watermarks taken from a PDF. The form's `/BBox` is the visible crop box
-/// (clipped to the media box), and its `/Matrix` undoes the page rotation, so it draws upright
-/// as displayed. Returns the form and its displayed size in points.
-pub fn page_as_form(dst: &mut Document, src: &Document, page: usize) -> Result<(ObjRef, (f64, f64)), OrganizeError> {
-    use pdfcraft_cos::Stream;
+/// Copy a form [`page_as_form`] made in `src` into `dst`, with what it draws and its layers.
+pub fn import_form(dst: &mut Document, src: &Document, form: ObjRef) -> Result<ObjRef, OrganizeError> {
+    let mut copier = Copier::new(src, HashMap::new(), HashMap::new());
+    let copied = copier.copy_value(dst, &Object::Ref(form), None)?;
+    register_layers(dst, src, &copier.ocgs)?;
+    copied.as_ref().ok_or_else(|| OrganizeError::Invalid("the form can't be copied".into()))
+}
+
+/// The page's own dictionary, it with what it inherits, and the box a viewer shows.
+fn page_shown(src: &Document, page: usize) -> Result<(Dict, Dict, [f64; 4]), OrganizeError> {
     let all = walk(src)?;
     // `walk` gives the inheritable attributes (resources, boxes, rotation); the content is
     // the page's own.
@@ -657,8 +661,36 @@ pub fn page_as_form(dst: &mut Document, src: &Document, page: usize) -> Result<(
     };
     let bbox =
         raw_rect(b"CropBox").or_else(|| raw_rect(b"MediaBox")).filter(|b| b[0] == b[2] || b[1] == b[3]).unwrap_or_else(|| source_page.crop(src));
-    let (w, h) = (bbox[2] - bbox[0], bbox[3] - bbox[1]);
+    Ok((own, source_page.dict, bbox))
+}
+
+/// What maps the crop box to (0, 0)–(w, h) as displayed, turning a rotated page upright, and that size.
+fn upright(src: &Document, d: &Dict, bbox: [f64; 4]) -> ([f64; 6], (f64, f64)) {
     let rotate = d.get(b"Rotate").and_then(|r| src.resolve(r).as_int()).unwrap_or(0).rem_euclid(360);
+    let m: [f64; 6] = match rotate {
+        90 => [0.0, -1.0, 1.0, 0.0, -bbox[1], bbox[2]],
+        180 => [-1.0, 0.0, 0.0, -1.0, bbox[2], bbox[3]],
+        270 => [0.0, 1.0, -1.0, 0.0, bbox[3], -bbox[0]],
+        _ => [1.0, 0.0, 0.0, 1.0, -bbox[0], -bbox[1]],
+    };
+    let (w, h) = (bbox[2] - bbox[0], bbox[3] - bbox[1]);
+    (m, if rotate == 90 || rotate == 270 { (h, w) } else { (w, h) })
+}
+
+/// The matrix from page `page`'s user space to it upright as displayed, from its bottom-left corner,
+/// and its displayed size in points: those of [`page_as_form`].
+pub fn page_upright(src: &Document, page: usize) -> Result<([f64; 6], (f64, f64)), OrganizeError> {
+    let (_, d, bbox) = page_shown(src, page)?;
+    Ok(upright(src, &d, bbox))
+}
+
+/// Page `page` of `src` as a form XObject in `dst` (its content and resources, no annotations),
+/// for backgrounds and watermarks taken from a PDF. The form's `/BBox` is the visible crop box
+/// (clipped to the media box), and its `/Matrix` undoes the page rotation, so it draws upright
+/// as displayed. Returns the form and its displayed size in points.
+pub fn page_as_form(dst: &mut Document, src: &Document, page: usize) -> Result<(ObjRef, (f64, f64)), OrganizeError> {
+    use pdfcraft_cos::Stream;
+    let (own, d, bbox) = page_shown(src, page)?;
     // Content: the page's streams, decoded and joined. Of a stream damaged partway, the copy draws
     // what decoded before the damage.
     let content = match own.get(b"Contents") {
@@ -675,16 +707,9 @@ pub fn page_as_form(dst: &mut Document, src: &Document, page: usize) -> Result<(
     fd.set(b"Type".to_vec(), Object::name("XObject"));
     fd.set(b"Subtype".to_vec(), Object::name("Form"));
     fd.set(b"BBox".to_vec(), Object::Array(bbox.iter().map(|v| Object::Real(*v)).collect()));
-    // Map the crop box to (0, 0)–(w, h) as displayed (turning a rotated page upright).
-    let m: [f64; 6] = match rotate {
-        90 => [0.0, -1.0, 1.0, 0.0, -bbox[1], bbox[2]],
-        180 => [-1.0, 0.0, 0.0, -1.0, bbox[2], bbox[3]],
-        270 => [0.0, 1.0, -1.0, 0.0, bbox[3], -bbox[0]],
-        _ => [1.0, 0.0, 0.0, 1.0, -bbox[0], -bbox[1]],
-    };
+    let (m, size) = upright(src, &d, bbox);
     fd.set(b"Matrix".to_vec(), Object::Array(m.iter().map(|v| Object::Real(*v)).collect()));
     fd.set(b"Resources".to_vec(), resources);
     let r = dst.add(Object::Stream(Stream::flate(fd, &content)));
-    let size = if rotate == 90 || rotate == 270 { (h, w) } else { (w, h) };
     Ok((r, size))
 }

@@ -31,6 +31,8 @@ use pdfcraft_render::{DestView, DocInfo, LayerOp, LinkTarget, PageText, RenderRe
 
 use crate::{PdfCraftApp, QuickTool, RightPanel, comments};
 
+pub(crate) mod ahead;
+pub(crate) mod tiles;
 mod area;
 pub(crate) mod bars;
 mod cache;
@@ -353,6 +355,10 @@ pub struct PageSession {
     pub compare_marks: Vec<(usize, [f32; 4], Color32)>,
     /// Full screen's transitions, display times, pointer and click turns (see [`presenter`]).
     pub(crate) presenter: presenter::Presenter,
+    /// The large picture made of a heavy page while the view rests.
+    pub(crate) ahead: ahead::Ahead,
+    /// The tiles a page larger than a texture is shown in.
+    pub(crate) tiles: tiles::Tiles,
     /// An edit requested by the view (organize toolbar, keys), applied by the app this frame.
     pub pending_edit: Option<Edit>,
     /// The pending edit is a Fill & Sign signature or initials placed on this page: once it applies, the app notes
@@ -476,6 +482,8 @@ impl PageSession {
             flash: None,
             compare_marks: Vec::new(),
             presenter: Default::default(),
+            ahead: Default::default(),
+            tiles: Default::default(),
             pending_edit: None,
             fill_signature: None,
             pending_page: None,
@@ -962,6 +970,7 @@ fn finish_sign_requests(
 /// What the page body reads besides the session, settled before the page view is shown: the document, the tool and
 /// the frame's facts. One per pass; the body never changes it.
 struct PageBodyCx<'a> {
+    source: &'a DocPages<'a>,
     doc: &'a pdfcraft_engine::Document,
     info: &'a DocInfo,
     revisions: &'a PageRevisions,
@@ -1035,6 +1044,8 @@ impl PageBodyCx<'_> {
 struct BodyOut {
     /// The canvas view the page view showed this pass.
     shown: Option<CanvasView>,
+    /// The part of the screen the pages show in.
+    within: Option<egui::Rect>,
     /// The Crop tool's double-click: open Set Page Boxes on that page.
     open_boxes: bool,
     /// The Crop tool's drawn rectangle: its page and user-space rectangle, for Set Page Boxes to open seeded from.
@@ -1543,6 +1554,9 @@ fn page_body(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallbac
     session.placed.clear();
     session.placed.extend_from_slice(body.pages);
     out.shown = Some(body.view);
+    out.within = Some(body.rect);
+    ahead::paint(ui, cx.source, cx.view_key, body.pages, body.rect);
+    session.tiles.paint(ui, cx.source, cx.view_key, body.pages, body.rect);
     let Some(parts_out) = parts.as_ref() else { return };
     let shown = cx.tool == QuickTool::Select && !cx.preparing;
     let tabs: Vec<_> = body
@@ -1987,7 +2001,11 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
         by_line: &by_line,
         custom_stamp,
     };
+    let source = DocPages::new(&app.session, doc_id).rotated(state.rotation).shown_at(scale).revisions(revisions).reports(reports);
+    let made_ahead = session.ahead.made(&source, view_key);
+    let source = source.ahead(made_ahead);
     let cx = PageBodyCx {
+        source: &source,
         doc,
         info,
         revisions,
@@ -2022,7 +2040,6 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
         all_text,
         table_preview: table_preview.as_ref(),
     };
-    let source = DocPages::new(&app.session, doc_id).rotated(state.rotation).revisions(revisions).reports(reports);
     // A modal over the pages blocks the canvas's keys and presses in the framework, so the view needs no gate here.
     // Scope each tab's PageView by its view key so per-canvas gestures (like middle-button autoscroll) stay tab-local.
     let mut callbacks = PageCallbacks { session, momentary, cx: &cx, out: &mut body_out, parts: None, field_arrived: false };
@@ -2041,6 +2058,10 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
                 .show_at_with(ui, rect, &mut callbacks, page_before, page_body)
         })
         .inner;
+    session.ahead.follow(ui.ctx(), &source, view_key, state, &out.pages);
+    if let Some(within) = body_out.within {
+        session.tiles.follow(ui.ctx(), &source, view_key, scale, &out.pages, within);
+    }
     // A primary click on the unclaimed pasteboard gives the reader its keyboard back. In
     // particular, a focused zoom editor must not keep the arrow keys after the reader clicks
     // beside a page. Canvas controls and page parts handle their own focus and are excluded.

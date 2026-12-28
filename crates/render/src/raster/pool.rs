@@ -27,6 +27,9 @@ pub(super) struct Busy {
     since: std::time::Instant,
     stage: BusyStage,
     pub(super) cancelled: Arc<AtomicBool>,
+    /// Set with `cancelled` once nothing else of the page is wanted either: reading its recording,
+    /// which every zoom level and tile shares, goes on until then.
+    abandoned: Arc<AtomicBool>,
     valid: Arc<AtomicBool>,
 }
 
@@ -87,6 +90,9 @@ pub(super) struct Shared {
     /// Test hook: count parser initializations, including failed parses.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) parses: std::sync::atomic::AtomicUsize,
+    /// What the workers have read of heavy pages.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) recordings: Arc<super::recordings::Recordings>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) parser: PoolParser,
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -114,12 +120,16 @@ pub(super) fn same_request(a: RenderRequest, b: RenderRequest) -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Shared {
-    fn cancel_in_flight(&self, obsolete: &[RenderRequest]) {
+    /// Stop the renders of `obsolete` requests, and reading the pages none of `wanted` shows.
+    fn cancel_in_flight(&self, obsolete: &[RenderRequest], wanted: &std::collections::HashSet<usize>) {
         let busy = lock(&self.busy);
         for busy in busy.iter().flatten() {
             if obsolete.iter().copied().any(|request| same_request(request, busy.request)) {
                 busy.cancelled.store(true, Ordering::Release);
                 busy.valid.store(false, Ordering::Release);
+            }
+            if !wanted.contains(&busy.request.page) {
+                busy.abandoned.store(true, Ordering::Release);
             }
         }
     }
@@ -254,12 +264,45 @@ pub struct RenderPool {
 
 impl RenderPool {
     pub fn new(bytes: Arc<Vec<u8>>, threads: usize, config: RenderConfig) -> Self {
-        Self::with_mode(bytes, threads, config, false)
+        Self::with_mode(bytes, threads, config, false, Shared::default())
     }
 
-    fn with_mode(bytes: Arc<Vec<u8>>, threads: usize, config: RenderConfig, inline: bool) -> Self {
+    /// A pool for another version of this one's document, such as after an edit. A heavy page whose
+    /// own content is the same, whatever its annotations, isn't read again.
+    #[must_use]
+    pub fn renewed(&self, bytes: Arc<Vec<u8>>, threads: usize, config: RenderConfig) -> Self {
+        Self::with_mode(bytes, threads, config, false, self.next_shared())
+    }
+
+    /// What has been read of the document's heavy pages, for renderers outside the pool.
+    pub fn shared_pages(&self) -> super::SharedPages {
+        super::SharedPages {
+            bytes: self.bytes.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            recordings: self.shared.recordings.clone(),
+        }
+    }
+
+    /// [`Self::renewed`], as [`Self::new_inline`]: it draws nothing of the document's, and only holds
+    /// what was read for the pool after it.
+    #[must_use]
+    pub fn renewed_inline(&self, bytes: Arc<Vec<u8>>, config: RenderConfig) -> Self {
+        Self::with_mode(bytes, 0, config, true, self.next_shared())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn next_shared(&self) -> Shared {
+        Shared { recordings: super::recordings::Recordings::after(&self.shared.recordings).into(), ..Shared::default() }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn next_shared(&self) -> Shared {
+        Shared::default()
+    }
+
+    fn with_mode(bytes: Arc<Vec<u8>>, threads: usize, config: RenderConfig, inline: bool, shared: Shared) -> Self {
         let threads = if inline || cfg!(target_arch = "wasm32") { 0 } else { threads.max(1) };
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(shared);
         let results_tx = shared.queue.clone();
         let results = ResultReceiver(shared.queue.clone());
         let mut pool = Self {
@@ -315,7 +358,7 @@ impl RenderPool {
 
     /// A pool without worker threads: renders inside `try_recv` (the web path; also used in tests).
     pub fn new_inline(bytes: Arc<Vec<u8>>, config: RenderConfig) -> Self {
-        Self::with_mode(bytes, 0, config, true)
+        Self::with_mode(bytes, 0, config, true, Shared::default())
     }
 
     /// `true` when rendering happens on the caller's thread (no worker threads available).
@@ -342,11 +385,13 @@ impl RenderPool {
     /// every call, or the finished result is dropped to save memory.
     pub fn set_queue(&self, requests: Vec<RenderRequest>) {
         #[cfg(not(target_arch = "wasm32"))]
+        let wanted = requests.iter().map(|r| r.page).collect();
+        #[cfg(not(target_arch = "wasm32"))]
         let obsolete = self.shared.queue.replace(requests);
         #[cfg(target_arch = "wasm32")]
         let _ = self.shared.queue.replace(requests);
         #[cfg(not(target_arch = "wasm32"))]
-        self.shared.cancel_in_flight(&obsolete);
+        self.shared.cancel_in_flight(&obsolete, &wanted);
         self.wake_workers();
     }
 
@@ -408,6 +453,7 @@ impl RenderPool {
                         *slot = None; // the worker sees this and exits when it returns
                         // Told to stop at its next operator; its replacement retries the page.
                         busy.cancelled.store(true, Ordering::Release);
+                        busy.abandoned.store(true, Ordering::Release);
                         busy.valid.store(false, Ordering::Release);
                         if let Some(s) = stop.get(id) {
                             s.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -503,6 +549,7 @@ impl Drop for RenderPool {
         #[cfg(not(target_arch = "wasm32"))]
         for busy in lock(&self.shared.busy).iter().flatten() {
             busy.cancelled.store(true, Ordering::Release);
+            busy.abandoned.store(true, Ordering::Release);
             busy.valid.store(false, Ordering::Release);
         }
         for s in lock(&self.shared.stop).iter() {
@@ -553,6 +600,7 @@ pub(super) fn worker(
                     let _ = lock(&gate.release).recv();
                 }
                 let request_cancelled = Arc::new(AtomicBool::new(false));
+                let page_abandoned = Arc::new(AtomicBool::new(false));
                 let request_valid = Arc::new(AtomicBool::new(true));
                 if lock(&shared.stuck).contains(&req.into()) {
                     let error = format!("page {} was skipped earlier because rendering failed or took too long", req.page + 1);
@@ -585,6 +633,7 @@ pub(super) fn worker(
                         since: std::time::Instant::now(),
                         stage,
                         cancelled: request_cancelled.clone(),
+                        abandoned: page_abandoned.clone(),
                         valid: request_valid.clone(),
                     });
                 }
@@ -718,7 +767,12 @@ pub(super) fn worker(
                         panic!("injected page panic");
                     }
                     match pdf {
-                        Some(pdf) => render_page(pdf, cache, &settings, &config, req),
+                        Some(pdf) => {
+                            let stop = || request_cancelled.load(Ordering::Acquire);
+                            let shared =
+                                super::SharedRecordings { recordings: &shared.recordings, abandoned: &page_abandoned, stop: &stop, kept_only: false };
+                            render_page(pdf, cache, &settings, &config, req, Some(shared))
+                        }
                         None => Err(("the document could not be parsed".into(), false)),
                     }
                 }))

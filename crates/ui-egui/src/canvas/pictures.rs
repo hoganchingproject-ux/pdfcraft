@@ -10,9 +10,11 @@ use craft::ui::primitives::textures::{LoadFailure, LoadedPicture, Revision, Thum
 use egui::{Color32, ColorImage, Rect};
 use pdfcraft_engine::{DocId, Session};
 use pdfcraft_render::DocInfo;
-use pdfcraft_render::{PRINT_TAG, PageRenderer, RenderConfig, RenderRequest, RenderWarning, RequestKind, Tile};
+use pdfcraft_render::{PRINT_TAG, PageRenderer, RenderConfig, RenderRequest, RenderWarning, RequestKind, SharedPages, Tile, device_pixels};
 
-use super::cache::{grayscale, texture_image};
+use super::ahead::AHEAD_SIDE;
+use super::cache::{BASE_SIDE, TILE_THRESHOLD, grayscale, texture_image};
+use super::tiles;
 
 /// A print preview picture: the page, in colour or as the monochrome print will be.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -129,8 +131,14 @@ pub struct DocPages<'a> {
     generation: u64,
     info: Option<&'a DocInfo>,
     bytes: Arc<Vec<u8>>,
+    /// What earlier jobs read of the document, which a picture of a heavy page is drawn from.
+    shared: Option<SharedPages>,
     config: RenderConfig,
     rotation: u16,
+    /// Device pixels per page unit of the view they are shown in, when one shows them.
+    shown_at: Option<f32>,
+    /// The page a large picture of which is drawn already ([`super::ahead`]).
+    ahead: Option<usize>,
     revisions: Option<&'a PageRevisions>,
     reports: Option<RenderReports>,
 }
@@ -144,8 +152,11 @@ impl<'a> DocPages<'a> {
             generation: document.map_or(0, |doc| doc.edit_generation()),
             info: document.map(|d| &d.info),
             bytes: document.map(|d| d.display.clone()).unwrap_or_default(),
+            shared: document.map(|d| d.renderer.shared_pages()),
             config: session.render_config(doc).unwrap_or_default(),
             rotation: 0,
+            shown_at: None,
+            ahead: None,
             revisions: None,
             reports: None,
         }
@@ -156,6 +167,59 @@ impl<'a> DocPages<'a> {
     pub fn rotated(mut self, degrees: u16) -> Self {
         self.rotation = degrees % 360;
         self
+    }
+
+    /// Shows the pages at `scale` device pixels per page unit. A page too large for a texture then has only a coarse
+    /// picture of its own: the view covers the part on screen with a sharp one, so the whole page shows no longer
+    /// than it takes to draw that part after a move, and at full size it would take 47 MB.
+    #[must_use]
+    pub fn shown_at(mut self, scale: f32) -> Self {
+        self.shown_at = Some(scale);
+        self
+    }
+
+    /// `page` has a large picture already, which goes under its sharp part in place of a coarse one.
+    #[must_use]
+    pub(super) fn ahead(mut self, page: Option<usize>) -> Self {
+        self.ahead = page;
+        self
+    }
+
+    /// Which version of `page` its pictures are of.
+    pub(super) fn version(&self, page: usize) -> (u64, u64) {
+        self.revisions.map_or((self.generation, 0), |r| r.of(page))
+    }
+
+    /// The rotation its pictures are shown at.
+    pub(super) fn turned(&self) -> u16 {
+        self.rotation
+    }
+
+    /// Whether `page` takes long to draw, as far as has been seen.
+    pub(super) fn is_heavy(&self, page: usize) -> bool {
+        self.shared.as_ref().is_some_and(|shared| shared.is_heavy(page))
+    }
+
+    /// Whether a small part of `page` is drawn quickly.
+    pub(super) fn draws_parts_quickly(&self, page: usize) -> bool {
+        self.shared.as_ref().is_some_and(|shared| shared.draws_parts_quickly(page))
+    }
+
+    /// The size of `page` in pixels at `scale`, as it is shown, turned.
+    pub(super) fn pixels(&self, page: usize, scale: f32) -> [u32; 2] {
+        let Some(info) = self.info.and_then(|i| i.pages.get(page)) else { return [0; 2] };
+        let (w, h) = (device_pixels(info.width, scale), device_pixels(info.height, scale));
+        if self.rotation % 180 == 90 { [h, w] } else { [w, h] }
+    }
+
+    /// The pages in tiles.
+    pub(super) fn tiles(&self) -> TilePages<'_> {
+        TilePages(self)
+    }
+
+    /// The pages for a store that several views share.
+    pub(super) fn keyed(&self, view: u64) -> KeyedPages<'_> {
+        KeyedPages { pages: self, view }
     }
 
     /// Versions the pictures by `revisions`.
@@ -172,15 +236,40 @@ impl<'a> DocPages<'a> {
         self
     }
 
+    /// The longest side of the picture for `request`, in pixels: that of the request, but for the picture under the
+    /// sharp part of a page past the texture side.
+    fn side(&self, page: usize, request: &ThumbRequest) -> u32 {
+        let side = request.side;
+        let covered = request.region.is_none() && side as f32 >= TILE_THRESHOLD;
+        let shown = self.shown_at.zip(self.info.and_then(|i| i.pages.get(page))).filter(|_| covered);
+        match shown {
+            Some((scale, info)) if (info.width.max(info.height) * scale).round() > side as f32 => {
+                if self.ahead == Some(page) {
+                    AHEAD_SIDE
+                } else {
+                    BASE_SIDE as u32
+                }
+            }
+            _ => side,
+        }
+    }
+
+    /// Whether `request` is for the sharp part of a page that shows it in tiles instead.
+    fn in_tiles(&self, page: usize, request: &ThumbRequest) -> bool {
+        request.region.is_some() && self.shown_at.is_some_and(|scale| tiles::used(self, page, scale))
+    }
+
     fn revision_of(&self, page: usize, request: &ThumbRequest, print: Option<bool>) -> Revision {
-        let generation = self.revisions.map_or((self.generation, 0), |r| r.of(page));
+        let generation = self.version(page);
         let region = request.region.map(|r| [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()]);
-        Revision::of(&(self.id, generation, request.side, region, self.rotation, print))
+        Revision::of(&(self.id, generation, self.side(page, request), region, self.rotation, print, self.in_tiles(page, request)))
     }
 
     /// The job making `page` at `request`; `print` is `Some(grayscale)` for a print preview.
     fn render_page(&self, page: usize, request: &ThumbRequest, print: Option<bool>) -> ThumbRender {
-        let reports = self.reports.clone();
+        if self.in_tiles(page, request) {
+            return ThumbRender::Blank;
+        }
         let Some(info) = self.info.and_then(|i| i.pages.get(page)) else {
             return ThumbRender::Later(Box::new(|_| Err(LoadFailure::Missing)));
         };
@@ -188,7 +277,7 @@ impl<'a> DocPages<'a> {
         let region = request.region.map(|r| unturned(r, self.rotation));
         let (pw, ph) = (f64::from(info.width), f64::from(info.height));
         let part = region.map_or((pw, ph), |r| (f64::from(r.width()) * pw, f64::from(r.height()) * ph));
-        let scale = (f64::from(request.side) / part.0.max(part.1).max(1e-3)) as f32;
+        let scale = (f64::from(self.side(page, request)) / part.0.max(part.1).max(1e-3)) as f32;
         if !scale.is_finite() || scale <= 0.0 {
             return ThumbRender::Later(Box::new(|_| Err(LoadFailure::Unreadable)));
         }
@@ -198,7 +287,16 @@ impl<'a> DocPages<'a> {
             w: (part.0 * f64::from(scale)).ceil().max(1.0) as u32,
             h: (part.1 * f64::from(scale)).ceil().max(1.0) as u32,
         });
-        let (bytes, rotation) = (self.bytes.clone(), self.rotation);
+        // Under a sharp part any picture of the whole page does: the large one of last time is there at once.
+        let coarse = tile.is_none() && request.side > AHEAD_SIDE && self.side(page, request) < AHEAD_SIDE;
+        let kept_scale = coarse.then(|| (f64::from(AHEAD_SIDE) / pw.max(ph).max(1e-3)) as f32);
+        self.render_part(page, scale, tile, print, kept_scale)
+    }
+
+    /// Draw `page`, or a `tile` of it, at `scale`; or a picture of the whole kept at `kept_scale`, when there is one.
+    fn render_part(&self, page: usize, scale: f32, tile: Option<Tile>, print: Option<bool>, kept_scale: Option<f32>) -> ThumbRender {
+        let reports = self.reports.clone();
+        let (bytes, shared, rotation) = (self.bytes.clone(), self.shared.clone(), self.rotation);
         // Installed faces draw on screen only: a print preview must match the printout.
         let config = if print.is_some() { self.config.clone() } else { self.config.clone().on_screen() };
         let tag = if print.is_some() { PRINT_TAG } else { 0 };
@@ -208,7 +306,15 @@ impl<'a> DocPages<'a> {
                 return Err(LoadFailure::Missing);
             }
             let mut renderer = PageRenderer::new(bytes, config);
-            let out = renderer.render(RenderRequest { page, kind: RequestKind::Pixels, tile, scale, tag, preview: false });
+            let request = RenderRequest { page, kind: RequestKind::Pixels, tile, scale, tag, preview: false };
+            let out = match &shared {
+                Some(shared) => {
+                    let stop = || cancel.is_cancelled();
+                    let kept = kept_scale.and_then(|scale| renderer.render_kept(RenderRequest { scale, ..request }, shared, &stop));
+                    kept.unwrap_or_else(|| renderer.render_shared(request, shared, &stop))
+                }
+                None => renderer.render(request),
+            };
             if cancel.is_cancelled() {
                 return Err(LoadFailure::Missing);
             }
@@ -263,6 +369,53 @@ impl PageSource for DocPages<'_> {
     }
 }
 
+/// [`DocPages`] in tiles.
+pub(super) struct TilePages<'a>(&'a DocPages<'a>);
+
+impl ThumbSource<tiles::Tile> for TilePages<'_> {
+    fn revision(&self, tile: &tiles::Tile, _request: &ThumbRequest) -> Revision {
+        Revision::of(&(self.0.id, self.0.version(tile.page), self.0.rotation))
+    }
+
+    fn render(&self, tile: &tiles::Tile, _request: &ThumbRequest) -> ThumbRender {
+        let place = tile.place(self.0.pixels(tile.page, tile.scale()));
+        match unturned_tile(place, self.0.rotation) {
+            Some(part) => self.0.render_part(tile.page, tile.scale(), Some(part), None, None),
+            None => ThumbRender::Blank,
+        }
+    }
+}
+
+/// The part of the unturned page that shows at `place` once the page is turned `rotation` degrees clockwise.
+pub(super) fn unturned_tile(place: tiles::Place, rotation: u16) -> Option<Tile> {
+    let tiles::Place { from: [u0, v0], to: [u1, v1], of: [w, h] } = place;
+    let (left, right) = (w.checked_sub(u1)?, w.checked_sub(u0)?);
+    let (top, bottom) = (h.checked_sub(v1)?, h.checked_sub(v0)?);
+    let [x0, y0, x1, y1] = match rotation % 360 {
+        90 => [v0, left, v1, right],
+        180 => [left, top, right, bottom],
+        270 => [top, u0, bottom, u1],
+        _ => [u0, v0, u1, v1],
+    };
+    Some(Tile { x: x0, y: y0, w: x1.checked_sub(x0).filter(|w| *w > 0)?, h: y1.checked_sub(y0).filter(|h| *h > 0)? })
+}
+
+/// [`DocPages`] of one of the views that share a store.
+pub(super) struct KeyedPages<'a> {
+    pages: &'a DocPages<'a>,
+    view: u64,
+}
+
+impl ThumbSource<(u64, usize)> for KeyedPages<'_> {
+    fn revision(&self, (view, page): &(u64, usize), request: &ThumbRequest) -> Revision {
+        Revision::of(&(view, self.pages.revision_of(*page, request, None)))
+    }
+
+    fn render(&self, (view, page): &(u64, usize), request: &ThumbRequest) -> ThumbRender {
+        if *view == self.view { self.pages.render_page(*page, request, None) } else { ThumbRender::Blank }
+    }
+}
+
 impl ThumbSource<usize> for DocPages<'_> {
     fn revision(&self, key: &usize, request: &ThumbRequest) -> Revision {
         self.revision_of(*key, request, None)
@@ -301,7 +454,7 @@ fn unturned(region: Rect, rotation: u16) -> Rect {
 }
 
 /// `image` turned `rotation` degrees clockwise (a multiple of 90; anything else leaves it).
-fn turned(image: ColorImage, rotation: u16) -> ColorImage {
+pub(super) fn turned(image: ColorImage, rotation: u16) -> ColorImage {
     let [w, h] = image.size;
     let at = |x: usize, y: usize| image.pixels.get(y.saturating_mul(w).saturating_add(x)).copied().unwrap_or(Color32::TRANSPARENT);
     match rotation % 360 {
@@ -369,6 +522,23 @@ mod tests {
         assert_eq!((after.width, after.height), (before.height, before.width));
         let request = ThumbRequest::for_cell(96.0, 1.0);
         assert_ne!(plain.revision(&0usize, &request), turned.revision(&0usize, &request));
+    }
+
+    /// A page past the texture side is covered by a sharp picture of the part in view, so its own is a coarse one. One
+    /// that just fits is not covered, and must be sharp itself.
+    #[test]
+    fn only_a_page_under_a_sharp_part_is_drawn_coarsely() {
+        let mut session = Session::new();
+        let blank = session.create_blank(2048.0, 1024.0, 1).expect("a blank page");
+        let id = session.open_new("large.pdf", blank).expect("document");
+        let pages = |scale| DocPages::new(&session, id).shown_at(scale);
+        let whole = ThumbRequest::exact(TILE_THRESHOLD, 1.0);
+        let part = whole.region(Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(0.5, 0.5)));
+        assert_eq!(pages(4.0).side(0, &whole), BASE_SIDE as u32);
+        assert_eq!(pages(4.0).side(0, &part), part.side);
+        assert_eq!(pages(2.0).side(0, &whole), whole.side);
+        assert_eq!(DocPages::new(&session, id).side(0, &whole), whole.side);
+        assert_ne!(pages(2.0).revision(&0usize, &whole), pages(4.0).revision(&0usize, &whole));
     }
 
     #[test]

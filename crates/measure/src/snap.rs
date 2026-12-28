@@ -3,7 +3,8 @@ use crate::{Point, Result, check_points, distance, invalid};
 use pdfcraft_content::{Matrix, ops};
 use pdfcraft_cos::{DecodeBudget, Dict, Document, ObjRef, Object};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// Open subpaths remembered for a fill, which closes each of them.
 const MAX_OPEN_SUBPATHS: usize = Limits::DEFAULT.segments;
@@ -49,6 +50,23 @@ pub struct Geometry {
     pub unreadable: usize,
     limits: Limits,
     grid: Grid,
+    /// Read from `segs` when first asked for.
+    long: OnceLock<LongLines>,
+}
+/// The long straight lines of a page that run along its x (the second list) and its y (the first),
+/// each made of what lies on one line: a grid line is often drawn as a row of dashes.
+type LongLines = [Vec<LongLine>; 2];
+#[derive(Clone, Copy, Debug)]
+struct LongLine {
+    /// Its x, or its y.
+    at: f64,
+    from: f64,
+    to: f64,
+}
+impl LongLine {
+    fn length(&self) -> f64 {
+        self.to - self.from
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -125,6 +143,35 @@ fn seg(s: &[f32; 4]) -> [Point; 2] {
 fn pt(x: f32, y: f32) -> Point {
     [f64::from(x), f64::from(y)]
 }
+/// The straight lines, along the page's axes, that take up a good part of what is drawn.
+fn long_lines(segments: impl Iterator<Item = [Point; 2]>) -> LongLines {
+    /// Lines this close, in points, are one.
+    const SAME: f64 = 0.1;
+    /// What lies on one line: the sum of its places by length, the length, and from where to where.
+    type Run = (f64, f64, f64, f64);
+    let mut runs: [HashMap<i64, Run>; 2] = Default::default();
+    let mut drawn = [[f64::MAX, f64::MIN]; 2];
+    for [a, b] in segments {
+        for axis in 0..2 {
+            drawn[axis] = [drawn[axis][0].min(a[axis]).min(b[axis]), drawn[axis][1].max(a[axis]).max(b[axis])];
+            let (from, to) = (a[1 - axis].min(b[1 - axis]), a[1 - axis].max(b[1 - axis]));
+            if (a[axis] - b[axis]).abs() > SAME / 4.0 || to - from < SAME {
+                continue;
+            }
+            let at = (a[axis] + b[axis]) / 2.0;
+            let run = runs[axis].entry((at / SAME).round() as i64).or_insert((0.0, 0.0, f64::MAX, f64::MIN));
+            *run = (run.0 + at * (to - from), run.1 + to - from, run.2.min(from), run.3.max(to));
+        }
+    }
+    [0, 1].map(|axis| {
+        let least = (drawn[1 - axis][1] - drawn[1 - axis][0]) * 0.1;
+        // Mostly drawn, or it is separate things that happen to line up.
+        let long = runs[axis].values().filter(|(_, length, from, to)| to - from >= least && *length >= (to - from) * 0.4);
+        let mut lines: Vec<LongLine> = long.map(|&(sum, length, from, to)| LongLine { at: sum / length, from, to }).collect();
+        lines.sort_by(|a, b| a.at.total_cmp(&b.at));
+        lines
+    })
+}
 impl Geometry {
     fn with_limits(limits: Limits) -> Self {
         Self { limits, ..Self::default() }
@@ -144,6 +191,23 @@ impl Geometry {
     /// Snap midpoints: each edge's or curve's middle, in drawing order.
     pub fn midpoints(&self) -> impl Iterator<Item = Point> + '_ {
         self.tgts.iter().map(|t| pt(t[4], t[5]))
+    }
+    /// Where two grid lines cross within `tolerance` of `at`. Of the long lines there, those along
+    /// each axis that reach furthest are the grid's: they run past the building to their bubbles,
+    /// while beams, walls and columns beside them end sooner. `None` when no such lines cross there,
+    /// or they run aslant.
+    pub fn grid_crossing(&self, at: Point, tolerance: f64) -> Option<Point> {
+        let lines = self.long.get_or_init(|| long_lines(self.segments()));
+        let nearest = |axis: usize| {
+            let near = || {
+                let start = lines[axis].partition_point(|l| l.at < at[axis] - tolerance);
+                let near = lines[axis][start..].iter().take_while(|l| l.at <= at[axis] + tolerance);
+                near.filter(|l| l.from - tolerance <= at[1 - axis] && at[1 - axis] <= l.to + tolerance)
+            };
+            let longest = near().map(LongLine::length).fold(0.0, f64::max);
+            near().filter(|l| l.length() >= longest * 0.9).map(|l| l.at).min_by(|a, b| (a - at[axis]).abs().total_cmp(&(b - at[axis]).abs()))
+        };
+        Some([nearest(0)?, nearest(1)?])
     }
     /// Dense intersection searches are capped independently from path extraction.
     pub fn intersection_limited(&self, at: Point, tolerance: f64) -> bool {

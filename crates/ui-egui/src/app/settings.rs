@@ -18,6 +18,7 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct Layout {
     pub reopen_last_session: Option<bool>,
+    pub keep_drawings: Option<bool>,
     pub restore_last_view: Option<bool>,
     /// JSON text: the per-file view memory.
     pub last_views: Option<String>,
@@ -97,6 +98,8 @@ pub struct Behavior {
     pub right_panel_closed: Option<bool>,
     /// JSON text: the Scan & OCR choices.
     pub ocr: Option<String>,
+    /// JSON text: the Overlay drawings choices, when they aren't the usual ones.
+    pub overlay: Option<String>,
     /// The last confirmed Reduce File Size quality.
     pub reduce_quality: Option<String>,
     pub default_zoom: Option<String>,
@@ -357,6 +360,26 @@ pub fn open() -> Store {
     let options = craft::settings::OpenOptions::new(craft::settings::Location::Dir(PathBuf::from(PdfCraftSettings::APP_ID)))
         .files(std::sync::Arc::new(craft::settings::LocalStorageFiles::new(4 << 20)));
     Store::open_with(options).0
+}
+
+/// The most disk space the drawings kept to open faster may take: a dozen of the heaviest.
+pub const MAX_KEPT_DRAWINGS: u64 = 2 << 30;
+
+/// The folder heavy drawings are kept in to open faster next time: `Drawings` in the portable data folder, or in
+/// the user's own cache folder, never a shared one.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn drawings_dir() -> Option<PathBuf> {
+    if let Some(dir) = nightly_profile_root().map(std::path::Path::to_path_buf).or_else(portable_dir) {
+        return Some(dir.join("Drawings"));
+    }
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
+    if cfg!(target_os = "macos") {
+        env("HOME").map(|h| h.join("Library/Caches/PdfCraft/Drawings"))
+    } else if cfg!(windows) {
+        env("LOCALAPPDATA").map(|d| d.join("PdfCraft").join("Drawings"))
+    } else {
+        env("XDG_CACHE_HOME").or_else(|| env("HOME").map(|h| h.join(".cache"))).map(|d| d.join("pdfcraft/drawings"))
+    }
 }
 
 /// The OCR Verify screen's user dictionary folder: the portable data folder's, else the
@@ -632,6 +655,7 @@ pub fn import_json(text: &str) -> (PdfCraftSettings, Vec<SectionError>) {
         let combine_columns = r.value("combine_columns").and_then(crate::combine_ui::columns_from_legacy);
         Layout {
             reopen_last_session: r.bool("reopen_last_session"),
+            keep_drawings: r.bool("keep_drawings"),
             restore_last_view: r.bool("restore_last_view"),
             last_views: r.text("last_views"),
             system_title_bar: r.bool("system_title_bar"),
@@ -698,6 +722,7 @@ pub fn import_json(text: &str) -> (PdfCraftSettings, Vec<SectionError>) {
             comments_panel_closed: r.bool("comments_panel_closed"),
             right_panel_closed: r.bool("right_panel_closed"),
             ocr: r.text("ocr"),
+            overlay: r.text("overlay"),
             reduce_quality: r.string("reduce_quality"),
             default_zoom: r.string("default_zoom"),
             language: r.string("language"),

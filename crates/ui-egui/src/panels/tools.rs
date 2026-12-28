@@ -205,6 +205,10 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, g: &'static ToolGroup) 
         Stack::new().fill().scroll(Scroll::vertical()).show(ui, |ui, _| crate::measure_ui::panel(app, ui));
         return;
     }
+    if g.id == crate::overlay_ui::TOOL {
+        Stack::new().fill().scroll(Scroll::vertical()).show(ui, |ui, _| crate::overlay_ui::panel(app, ui));
+        return;
+    }
     // Add a stamp: the palette.
     if g.id == "stamp" {
         stamp_palette(app, ui);

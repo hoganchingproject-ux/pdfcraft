@@ -8,17 +8,17 @@ use crate::dispatch::multi_threaded::worker::Worker;
 use crate::fine::{Fine, FineKernel};
 use crate::kurbo::{Affine, BezPath, PathEl, Point, Rect, Stroke};
 use crate::peniko::{BlendMode, Fill};
-use crate::region::Regions;
+use crate::region::{Region, Regions};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::{Debug, Formatter};
-use crossbeam_channel::TryRecvError;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::cell::RefCell;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex};
 use thread_local::ThreadLocal;
 use vello_common::clip::ClipContext;
@@ -31,14 +31,86 @@ use vello_common::mask::Mask;
 use vello_common::paint::{ImageResolver, Paint};
 use vello_common::render_graph::RenderGraph;
 use vello_common::strip::Strip;
-use vello_common::strip_generator::StripGenerator;
+use vello_common::strip_generator::{MAX_ALPHAS, StripGenerator};
 
 mod cost;
 mod worker;
 
-type RenderTaskSender = crossbeam_channel::Sender<RenderTask>;
-type CoarseTaskSender = ordered_channel::Sender<CoarseTask>;
+/// A batch and its place in the order of batches.
+type RenderTaskSender = crossbeam_channel::Sender<(u32, RenderTask)>;
 type CoarseTaskReceiver = ordered_channel::Receiver<CoarseTask>;
+
+/// PdfCraft patch (2): the cost of the commands collected before any thread is started. A scene
+/// below it is drawn on the calling thread, so light scenes don't pay for threads.
+const START_COST: f32 = 64.0 * COST_THRESHOLD;
+
+/// PdfCraft patch (2): batches that may wait for each worker. A scene is described faster than it
+/// is drawn, so without a bound the waiting paths would grow with the scene.
+const QUEUED_BATCHES: usize = 16;
+
+/// PdfCraft patch (2): what the calling thread and the workers share about the current scene.
+#[derive(Debug)]
+pub(crate) struct SceneState {
+    /// The most coverage values the scene keeps ([`Dispatcher::set_max_coverage`]).
+    max_coverage: AtomicUsize,
+    /// The coverage values the workers have taken for the paths they draw.
+    reserved_coverage: AtomicUsize,
+    /// A path was left out because the scene's coverage was full.
+    coverage_full: AtomicBool,
+    /// A worker panicked. The calling thread panics in turn, where its caller can catch it: a
+    /// panic that left a pool thread would abort the process.
+    failed: AtomicBool,
+    /// The dispatcher was dropped, so what is still queued needn't be drawn.
+    abandoned: AtomicBool,
+}
+
+impl SceneState {
+    fn new() -> Self {
+        Self {
+            max_coverage: AtomicUsize::new(MAX_ALPHAS),
+            reserved_coverage: AtomicUsize::new(0),
+            coverage_full: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn coverage_full(&self) -> bool {
+        self.coverage_full.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_coverage_full(&self) {
+        self.coverage_full.store(true, Ordering::Relaxed);
+    }
+
+    /// Take room for `amount` coverage values, unless that would reach the limit.
+    pub(crate) fn reserve_coverage(&self, amount: usize) -> bool {
+        let max = self.max_coverage.load(Ordering::Relaxed);
+        self.reserved_coverage
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
+                reserved.checked_add(amount).filter(|total| *total < max)
+            })
+            .is_ok()
+    }
+
+    /// Whether workers should pass over what is still queued.
+    fn stopped(&self) -> bool {
+        self.failed.load(Ordering::Relaxed) || self.abandoned.load(Ordering::Relaxed)
+    }
+
+    fn check_workers(&self) {
+        assert!(
+            !self.failed.load(Ordering::Relaxed),
+            "a rendering worker panicked"
+        );
+    }
+
+    fn reset(&self) {
+        self.reserved_coverage.store(0, Ordering::Relaxed);
+        self.coverage_full.store(false, Ordering::Relaxed);
+        self.failed.store(false, Ordering::Relaxed);
+    }
+}
 
 /// A dispatcher for multi-threaded rendering.
 ///
@@ -55,7 +127,21 @@ pub(crate) struct MultiThreadedDispatcher {
     wide: Wide,
     clip_context: ClipContext,
     /// The thread pool that is used for dispatching tasks.
-    thread_pool: ThreadPool,
+    ///
+    /// PdfCraft patch (2): `None` until the scene's cost passes [`START_COST`].
+    thread_pool: Option<ThreadPool>,
+    /// PdfCraft patch (2): the batches collected while there is no thread pool.
+    waiting: Vec<RenderTask>,
+    /// PdfCraft patch (2): the cost of `waiting`.
+    waiting_cost: f32,
+    /// PdfCraft patch (2): the system refused the threads, so the scene is drawn without them.
+    threads_refused: bool,
+    /// PdfCraft patch (2): draws the batches on the calling thread while there is no thread pool.
+    local_worker: Option<Worker>,
+    /// PdfCraft patch (2): state shared with the workers.
+    scene: Arc<SceneState>,
+    width: u16,
+    height: u16,
     allocation_group: AllocationGroup,
     /// The cost of the current batch.
     batch_cost: f32,
@@ -112,33 +198,23 @@ pub(crate) struct MultiThreadedDispatcher {
 impl MultiThreadedDispatcher {
     pub(crate) fn new(width: u16, height: u16, num_threads: u16, level: Level) -> Self {
         let wide = Wide::<MODE_CPU>::new(width, height);
-        let thread_pool = ThreadPoolBuilder::new()
-            .num_threads(num_threads as usize)
-            .build()
-            .unwrap();
         let alpha_storage = MaybePresent::new(vec![vec![]; usize::from(num_threads)]);
         let workers = Arc::new(ThreadLocal::new());
-
-        {
-            let thread_ids = Arc::new(AtomicU8::new(0));
-            let workers = workers.clone();
-
-            // Create all workers once in `new`, so that later on we can just call`.get().unwrap()`.
-            thread_pool.spawn_broadcast(move |_| {
-                let thread_id = thread_ids.fetch_add(1, Ordering::SeqCst);
-                let worker = Worker::new(width, height, thread_id, level);
-
-                let _ = workers.get_or(|| RefCell::new(worker));
-            });
-        }
 
         let task_idx = 0;
         let batch_cost = 0.0;
         let flushed = false;
 
-        let mut dispatcher = Self {
+        Self {
             wide,
-            thread_pool,
+            thread_pool: None,
+            waiting: vec![],
+            waiting_cost: 0.0,
+            threads_refused: false,
+            local_worker: None,
+            scene: Arc::new(SceneState::new()),
+            width,
+            height,
             allocations: Allocations::default(),
             allocation_group: AllocationGroup::default(),
             batch_cost,
@@ -153,11 +229,70 @@ impl MultiThreadedDispatcher {
             alpha_storage,
             num_threads,
             render_graph: RenderGraph::new(),
+        }
+    }
+
+    /// PdfCraft patch (2): start the workers and hand them the batches collected so far.
+    fn start_threads(&mut self) {
+        let Ok(thread_pool) = ThreadPoolBuilder::new()
+            .num_threads(usize::from(self.num_threads))
+            .build()
+        else {
+            self.threads_refused = true;
+            return;
         };
 
-        dispatcher.init();
+        {
+            let thread_ids = Arc::new(AtomicU8::new(0));
+            let workers = self.workers.clone();
+            let scene = self.scene.clone();
+            let (width, height, level) = (self.width, self.height, self.level);
 
-        dispatcher
+            // Create all workers once, so that later on we can just call`.get().unwrap()`.
+            thread_pool.spawn_broadcast(move |_| {
+                let thread_id = thread_ids.fetch_add(1, Ordering::SeqCst);
+                let worker = Worker::new(width, height, thread_id, level, scene.clone());
+
+                let _ = workers.get_or(|| RefCell::new(worker));
+            });
+        }
+
+        self.thread_pool = Some(thread_pool);
+        self.waiting_cost = 0.0;
+        for task in std::mem::take(&mut self.waiting) {
+            self.send(task);
+        }
+    }
+
+    /// PdfCraft patch (2): send a batch to the workers.
+    fn send(&mut self, task: RenderTask) {
+        if self.task_sender.is_none() {
+            self.init();
+        }
+        let idx = self.bump_task_idx();
+        if let Some(sender) = &self.task_sender {
+            // The workers receive until this sender is dropped, so this only waits for room.
+            let sent = sender.send((idx, task));
+            debug_assert!(sent.is_ok(), "the workers stopped receiving");
+        }
+    }
+
+    /// PdfCraft patch (2): draw the collected batches on this thread.
+    fn draw_waiting(&mut self, encoded_paints: &[EncodedPaint]) {
+        self.waiting_cost = 0.0;
+        let waiting = std::mem::take(&mut self.waiting);
+        let mut worker = self.local_worker.take().unwrap_or_else(|| {
+            Worker::new(self.width, self.height, 0, self.level, self.scene.clone())
+        });
+        self.alpha_storage
+            .with_inner(|alphas| worker.init(std::mem::take(&mut alphas[0])));
+        for task in waiting {
+            let task = worker.run_render_task(task);
+            self.run_coarse_task(task, encoded_paints);
+        }
+        self.alpha_storage
+            .with_inner(|alphas| alphas[0] = worker.finalize());
+        self.local_worker = Some(worker);
     }
 
     #[cfg(feature = "f32_pipeline")]
@@ -187,18 +322,25 @@ impl MultiThreadedDispatcher {
     }
 
     fn init(&mut self) {
-        let (render_task_sender, render_task_receiver) = crossbeam_channel::unbounded();
+        let Some(thread_pool) = &self.thread_pool else {
+            return;
+        };
+        let (render_task_sender, render_task_receiver) =
+            crossbeam_channel::bounded(QUEUED_BATCHES * usize::from(self.num_threads));
         let (coarse_task_sender, coarse_task_receiver) = ordered_channel::unbounded();
         let workers = self.workers.clone();
         let alpha_storage = self.alpha_storage.clone();
+        let scene = self.scene.clone();
 
+        // Results are ordered from 0 on in each new channel.
+        self.task_idx = 0;
         self.task_sender = Some(render_task_sender);
         self.coarse_task_receiver = Some(coarse_task_receiver);
 
         // Spawn the loop for the worker threads.
-        self.thread_pool.spawn_broadcast(move |_| {
+        thread_pool.spawn_broadcast(move |_| {
             let render_task_receiver = render_task_receiver.clone();
-            let mut coarse_task_sender = coarse_task_sender.clone();
+            let coarse_task_sender = coarse_task_sender.clone();
             let worker = workers.get().unwrap();
             let mut worker = worker.borrow_mut();
             let thread_id = worker.thread_id();
@@ -207,8 +349,18 @@ impl MultiThreadedDispatcher {
             alpha_storage
                 .with_inner(|alphas| worker.init(std::mem::take(&mut alphas[thread_id as usize])));
 
-            while let Ok(task) = render_task_receiver.recv() {
-                worker.run_render_task(task, &mut coarse_task_sender);
+            while let Ok((idx, task)) = render_task_receiver.recv() {
+                // PdfCraft patch (2): keep receiving, so that the calling thread never waits for
+                // room in the queue, but draw nothing more.
+                if scene.stopped() {
+                    continue;
+                }
+                match catch_unwind(AssertUnwindSafe(|| worker.run_render_task(task))) {
+                    // PdfCraft patch (2): this fails once the dispatcher was dropped without a
+                    // flush (its caller unwound), and then nobody needs the result.
+                    Ok(task) => drop(coarse_task_sender.send(idx as usize, task)),
+                    Err(_) => scene.failed.store(true, Ordering::Relaxed),
+                }
             }
 
             // If we reach this point, it means the `task_sender` has been dropped by the main thread
@@ -229,9 +381,6 @@ impl MultiThreadedDispatcher {
 
     fn register_task(&mut self, task: RenderTaskType) {
         self.flushed = false;
-        if self.task_sender.is_none() {
-            self.init();
-        }
 
         let cost = estimate_render_task_cost(&task, &self.allocation_group.path);
         self.allocation_group.render_tasks.push(task);
@@ -243,7 +392,10 @@ impl MultiThreadedDispatcher {
     }
 
     fn flush_tasks(&mut self) {
-        self.send_pending_tasks();
+        // PdfCraft patch (2): clips flush too, often with nothing drawn since the last one.
+        if !self.allocation_group.render_tasks.is_empty() {
+            self.send_pending_tasks();
+        }
 
         self.batch_cost = 0.0;
     }
@@ -255,21 +407,26 @@ impl MultiThreadedDispatcher {
     }
 
     fn send_pending_tasks(&mut self) {
-        let task_idx = self.bump_task_idx();
         let allocation_group =
             std::mem::replace(&mut self.allocation_group, self.allocations.get());
-        let task_sender = self.task_sender.as_mut().unwrap();
         let clip_path = self.clip_context.get().map(|c| OwnedClip {
             strips: c.strips.into(),
             alphas: c.alphas.into(),
             bbox: c.bbox,
         });
         let task = RenderTask {
-            idx: task_idx,
             clip_path,
             allocation_group,
         };
-        task_sender.send(task).unwrap();
+        if self.thread_pool.is_none() {
+            self.waiting.push(task);
+            self.waiting_cost += self.batch_cost;
+            if self.waiting_cost > START_COST && !self.threads_refused {
+                self.start_threads();
+            }
+            return;
+        }
+        self.send(task);
         // TODO: Pass encoded_paints here to enable overdraw elimination for opaque indexed
         // paints. Currently we pass an empty slice, so indexed paints render correctly but miss
         // the FillHint::OpaqueImage optimization. The challenge is that encoded_paints is a
@@ -290,72 +447,71 @@ impl MultiThreadedDispatcher {
     //
     // This is why we have the `abort_empty`flag.
     fn run_coarse(&mut self, abort_empty: bool, encoded_paints: &[EncodedPaint]) {
-        let result_receiver = self.coarse_task_receiver.as_mut().unwrap();
+        while let Some(receiver) = self.coarse_task_receiver.as_mut() {
+            // PdfCraft patch (2): wait for the workers instead of asking them in a loop.
+            let task = if abort_empty {
+                receiver.try_recv().ok()
+            } else {
+                receiver.recv().ok()
+            };
+            // A failed worker's results are missing, so nothing after them can be used.
+            self.scene.check_workers();
+            let Some(task) = task else { return };
+            self.run_coarse_task(task, encoded_paints);
+        }
+    }
 
-        loop {
-            match result_receiver.try_recv() {
-                Ok(mut task) => {
-                    let num_tasks = task.allocation_group.coarse_tasks.len();
-                    for cmd in task.allocation_group.coarse_tasks.drain(0..num_tasks) {
-                        match cmd {
-                            CoarseTaskType::RenderPath {
-                                strips: strip_range,
-                                paint,
-                                blend_mode,
-                                thread_id,
-                                mask,
-                            } => self.wide.generate(
-                                &task.allocation_group.strips
-                                    [strip_range.start as usize..strip_range.end as usize],
-                                paint.clone(),
-                                blend_mode,
-                                thread_id,
-                                mask,
-                                encoded_paints,
-                            ),
-                            CoarseTaskType::PushLayer {
-                                thread_id,
-                                clip_path,
-                                blend_mode,
-                                mask,
-                                opacity,
-                            } => {
-                                let clip_path = clip_path.map(|strip_range| {
-                                    &task.allocation_group.strips
-                                        [strip_range.start as usize..strip_range.end as usize]
-                                });
+    fn run_coarse_task(&mut self, mut task: CoarseTask, encoded_paints: &[EncodedPaint]) {
+        let num_tasks = task.allocation_group.coarse_tasks.len();
+        for cmd in task.allocation_group.coarse_tasks.drain(0..num_tasks) {
+            match cmd {
+                CoarseTaskType::RenderPath {
+                    strips: strip_range,
+                    paint,
+                    blend_mode,
+                    thread_id,
+                    mask,
+                } => self.wide.generate(
+                    &task.allocation_group.strips
+                        [strip_range.start as usize..strip_range.end as usize],
+                    paint.clone(),
+                    blend_mode,
+                    thread_id,
+                    mask,
+                    encoded_paints,
+                ),
+                CoarseTaskType::PushLayer {
+                    thread_id,
+                    clip_path,
+                    blend_mode,
+                    mask,
+                    opacity,
+                } => {
+                    let clip_path = clip_path.map(|strip_range| {
+                        &task.allocation_group.strips
+                            [strip_range.start as usize..strip_range.end as usize]
+                    });
 
-                                // layer_id 0 and filter None since filters aren't supported
-                                self.wide.push_layer(
-                                    0,
-                                    clip_path,
-                                    blend_mode,
-                                    mask,
-                                    opacity,
-                                    None,
-                                    // Transform can be IDENTITY because filters aren't supported in multi-threaded mode
-                                    Affine::IDENTITY,
-                                    &mut self.render_graph,
-                                    thread_id,
-                                );
-                            }
-                            CoarseTaskType::PopLayer => self.wide.pop_layer(&mut self.render_graph),
-                        }
-                    }
-
-                    // Put the allocation group back so it can be reused in future iterations!
-                    self.allocations.put(task.allocation_group);
+                    // layer_id 0 and filter None since filters aren't supported
+                    self.wide.push_layer(
+                        0,
+                        clip_path,
+                        blend_mode,
+                        mask,
+                        opacity,
+                        None,
+                        // Transform can be IDENTITY because filters aren't supported in multi-threaded mode
+                        Affine::IDENTITY,
+                        &mut self.render_graph,
+                        thread_id,
+                    );
                 }
-                Err(e) => match e {
-                    TryRecvError::Empty => {
-                        if abort_empty {
-                            return;
-                        }
-                    }
-                    TryRecvError::Disconnected => return,
-                },
+                CoarseTaskType::PopLayer => self.wide.pop_layer(&mut self.render_graph),
             }
         }
+
+        // Put the allocation group back so it can be reused in future iterations!
+        self.allocations.put(task.allocation_group);
     }
 
     fn rasterize_with<S: Simd, F: FineKernel<S>>(
@@ -372,35 +528,37 @@ impl MultiThreadedDispatcher {
         let wide = &self.wide;
         let alpha_slots = self.alpha_storage.take();
 
-        self.thread_pool.install(|| {
-            buffer.update_regions_par(|region| {
-                let x = region.x;
-                let y = region.y;
+        let draw_region = |region: &mut Region<'_>| {
+            let x = region.x;
+            let y = region.y;
 
-                let mut fine = fines
-                    .get_or(|| RefCell::new(Fine::<S, F>::new(simd)))
-                    .borrow_mut();
+            let mut fine = fines
+                .get_or(|| RefCell::new(Fine::<S, F>::new(simd)))
+                .borrow_mut();
 
-                let wtile = wide.get(x, y);
-                fine.set_coords(x, y);
+            let wtile = wide.get(x, y);
+            fine.set_coords(x, y);
 
-                fine.clear(wtile.bg);
-                for cmd in &wtile.cmds {
-                    let thread_idx = match cmd {
-                        Cmd::AlphaFill(a) => Some(wide.attrs.fill[a.attrs_idx as usize].thread_idx),
-                        Cmd::ClipStrip(a) => Some(wide.attrs.clip[a.attrs_idx as usize].thread_idx),
-                        _ => None,
-                    };
+            fine.clear(wtile.bg);
+            for cmd in &wtile.cmds {
+                let thread_idx = match cmd {
+                    Cmd::AlphaFill(a) => Some(wide.attrs.fill[a.attrs_idx as usize].thread_idx),
+                    Cmd::ClipStrip(a) => Some(wide.attrs.clip[a.attrs_idx as usize].thread_idx),
+                    _ => None,
+                };
 
-                    let alphas = thread_idx
-                        .map(|i| alpha_slots[i as usize].as_slice())
-                        .unwrap_or(&[]);
-                    fine.run_cmd(cmd, alphas, encoded_paints, image_resolver, &wide.attrs);
-                }
+                let alphas = thread_idx
+                    .map(|i| alpha_slots[i as usize].as_slice())
+                    .unwrap_or(&[]);
+                fine.run_cmd(cmd, alphas, encoded_paints, image_resolver, &wide.attrs);
+            }
 
-                fine.pack(region);
-            });
-        });
+            fine.pack(region);
+        };
+        match &self.thread_pool {
+            Some(pool) => pool.install(|| buffer.update_regions_par(draw_region)),
+            None => buffer.update_regions(draw_region),
+        }
 
         // Don't forget to put back the alpha buffers, so that they can be re-used in
         // the next path rendering iteration!
@@ -424,6 +582,9 @@ impl Dispatcher for MultiThreadedDispatcher {
         mask: Option<Mask>,
         _encoded_paints: &[EncodedPaint],
     ) {
+        if self.scene.coverage_full() {
+            return;
+        }
         let start = self.allocation_group.path.len() as u32;
         self.allocation_group.path.extend(path);
         let end = self.allocation_group.path.len() as u32;
@@ -449,6 +610,9 @@ impl Dispatcher for MultiThreadedDispatcher {
         mask: Option<Mask>,
         _encoded_paints: &[EncodedPaint],
     ) {
+        if self.scene.coverage_full() {
+            return;
+        }
         let start = self.allocation_group.path.len() as u32;
         self.allocation_group.path.extend(path);
         let end = self.allocation_group.path.len() as u32;
@@ -471,6 +635,9 @@ impl Dispatcher for MultiThreadedDispatcher {
         mask: Option<Mask>,
         _encoded_paints: &[EncodedPaint],
     ) {
+        if self.scene.coverage_full() {
+            return;
+        }
         // For multi-threaded, fall back to path-based rendering.
         // TODO: Implement optimized rect strip generation in worker threads.
         let start = self.allocation_group.path.len() as u32;
@@ -547,13 +714,22 @@ impl Dispatcher for MultiThreadedDispatcher {
                 alpha.clear();
             }
         });
+        self.waiting.clear();
+        self.waiting_cost = 0.0;
+        if let Some(worker) = &mut self.local_worker {
+            worker.reset();
+        }
+        self.scene.reset();
+        let Some(thread_pool) = &self.thread_pool else {
+            return;
+        };
 
         let workers = self.workers.clone();
         // + 1 since we also wait on the main thread.
         let barrier = Arc::new(Barrier::new(usize::from(self.num_threads) + 1));
         let t_barrier = barrier.clone();
 
-        self.thread_pool.spawn_broadcast(move |_| {
+        thread_pool.spawn_broadcast(move |_| {
             let worker = workers.get().unwrap();
             let mut borrowed = worker.borrow_mut();
             borrowed.reset();
@@ -561,8 +737,6 @@ impl Dispatcher for MultiThreadedDispatcher {
         });
 
         barrier.wait();
-
-        self.init();
     }
 
     fn flush(&mut self, encoded_paints: &[EncodedPaint]) {
@@ -571,6 +745,11 @@ impl Dispatcher for MultiThreadedDispatcher {
         }
 
         self.flush_tasks();
+        if self.thread_pool.is_none() {
+            self.draw_waiting(encoded_paints);
+            self.flushed = true;
+            return;
+        }
         let sender = core::mem::take(&mut self.task_sender);
         // Note that dropping the sender will signal to the workers that no more new paths
         // can arrive.
@@ -578,6 +757,19 @@ impl Dispatcher for MultiThreadedDispatcher {
         self.run_coarse(false, encoded_paints);
 
         self.flushed = true;
+    }
+
+    /// PdfCraft patch (2): known once the scene is flushed. Which paths were left out depends on
+    /// how the workers ran, so a caller that needs the same output each time draws the scene
+    /// again with `num_threads: 0`.
+    fn coverage_full(&self) -> bool {
+        self.scene.coverage_full()
+    }
+
+    fn set_max_coverage(&mut self, max: usize) {
+        self.scene
+            .max_coverage
+            .store(max.min(MAX_ALPHAS), Ordering::Relaxed);
     }
 
     fn rasterize(
@@ -653,6 +845,13 @@ impl Dispatcher for MultiThreadedDispatcher {
     fn pop_clip_path(&mut self) {
         self.flush_tasks();
         self.clip_context.pop_clip();
+    }
+}
+
+/// PdfCraft patch (2): a scene dropped before it was flushed isn't drawn to its end.
+impl Drop for MultiThreadedDispatcher {
+    fn drop(&mut self) {
+        self.scene.abandoned.store(true, Ordering::Relaxed);
     }
 }
 
@@ -761,7 +960,6 @@ impl AllocationGroup {
 
 #[derive(Debug)]
 pub(crate) struct RenderTask {
-    pub(crate) idx: u32,
     pub(crate) clip_path: Option<OwnedClip>,
     pub(crate) allocation_group: AllocationGroup,
 }
@@ -795,6 +993,9 @@ pub(crate) enum RenderTaskType {
         aliasing_threshold: Option<u8>,
     },
     PopLayer,
+    /// Fails the worker that draws it.
+    #[cfg(test)]
+    Panic,
 }
 
 pub(crate) struct CoarseTask {
@@ -869,8 +1070,8 @@ mod tests {
     use crate::Level;
     use crate::color::palette::css::BLUE;
     use crate::dispatch::Dispatcher;
-    use crate::dispatch::multi_threaded::MultiThreadedDispatcher;
-    use crate::kurbo::{Affine, Rect, Shape};
+    use crate::dispatch::multi_threaded::{MultiThreadedDispatcher, RenderTaskType};
+    use crate::kurbo::{self, Affine, Rect, Shape};
     use crate::peniko::{BlendMode, Fill};
     use vello_common::paint::{Paint, PremulColor};
 
@@ -896,5 +1097,33 @@ mod tests {
         assert_eq!(dispatcher.allocations.strips.entries.len(), 1);
         assert_eq!(dispatcher.allocations.render_tasks.entries.len(), 1);
         assert_eq!(dispatcher.allocations.coarse_tasks.entries.len(), 1);
+    }
+
+    /// PdfCraft patch (2): a panic on a pool thread aborts the process unless it is caught there,
+    /// and a caller waiting for that thread's result would never return.
+    #[test]
+    fn a_worker_panic_reaches_the_caller() {
+        let circle = kurbo::Circle::new((50.0, 50.0), 40.0).to_path(0.01);
+        let result = std::panic::catch_unwind(|| {
+            let mut dispatcher = MultiThreadedDispatcher::new(100, 100, 2, Level::new());
+            for i in 0..20_000 {
+                if i == 10_000 {
+                    dispatcher.register_task(RenderTaskType::Panic);
+                }
+                dispatcher.fill_path(
+                    &circle,
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Paint::Solid(PremulColor::from_alpha_color(BLUE)),
+                    BlendMode::default(),
+                    None,
+                    None,
+                    &[],
+                );
+            }
+            assert!(dispatcher.thread_pool.is_some(), "the scene is heavy enough for threads");
+            dispatcher.flush(&[]);
+        });
+        assert!(result.is_err(), "the caller is told");
     }
 }

@@ -21,7 +21,7 @@
 //! JPEG 2000 ...); those that are not in the target already are counted in
 //! [`Converted::images_left`].
 
-use pdfcraft_content::{Op, parse, serialize_ops};
+use pdfcraft_content::{Op, ops, write_op};
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, Stream};
 use std::collections::{HashMap, HashSet};
 
@@ -50,11 +50,16 @@ pub struct ConvertColours {
     /// caller that hands the result to a driver which can still make the spot colour grey: the
     /// darkness guess would print a light ink black. Off by default: every colour is converted.
     pub keep_unknown_spots: bool,
+    /// Draw everything in this one colour (sRGB, 0 to 1), as light or dark as it was, for telling
+    /// one plan from another laid over it: black becomes the colour and white stays white. `target`
+    /// is then RGB whatever it says, tiling patterns (hatches) are converted too, and the helper
+    /// for pictures is asked for shades of the colour. Gradients and inline images keep theirs.
+    pub tint: Option<[f64; 3]>,
 }
 
 impl Default for ConvertColours {
     fn default() -> Self {
-        Self { target: ColourTarget::Gray, preserve_black: true, images: true, annotations: false, keep_unknown_spots: false }
+        Self { target: ColourTarget::Gray, preserve_black: true, images: true, annotations: false, keep_unknown_spots: false, tint: None }
     }
 }
 
@@ -96,6 +101,19 @@ pub fn components(target: ColourTarget, c: [f64; 3], preserve_black: bool) -> Ve
             vec![f(c[0]), f(c[1]), f(c[2]), k]
         }
     }
+}
+
+/// `c` as a shade of `tint`. A filled area keeps how light it looks, so that a pale fill doesn't
+/// become a block. A line does not: yellow and pale grey ones, drawn for a dark screen, would hardly
+/// show, so any that can be seen gets at least half the colour, and one of a pure hue all of it.
+fn shade(tint: [f64; 3], c: [f64; 3], stroke: bool) -> Vec<f64> {
+    let ink = if stroke {
+        let ink = 1.0 - c.iter().copied().fold(1.0, f64::min);
+        if ink < 0.03 { ink } else { ink.max(0.5) }
+    } else {
+        1.0 - luma(c)
+    };
+    tint.iter().map(|t| (1.0 - ink.clamp(0.0, 1.0) * (1.0 - t)).clamp(0.0, 1.0)).collect()
 }
 
 fn op_for(target: ColourTarget, stroke: bool) -> &'static str {
@@ -148,12 +166,17 @@ struct State {
 /// state at the stream's end. `cs_res` is its `/ColorSpace` resource dictionary. Returns the
 /// new bytes when anything changed, and how many operators.
 fn rewrite(data: &[u8], state: &mut State, doc: &Document, cs_res: &Dict, settings: &ConvertColours) -> (Option<Vec<u8>>, usize) {
-    let mut ops: Vec<Op> = parse(data).ops;
+    // Read and copied one operator at a time, as a drawing has millions of them and only the few
+    // that set a colour change.
     let mut count = 0usize;
-    let mut out: Vec<Op> = Vec::with_capacity(ops.len());
+    let mut out: Vec<u8> = Vec::with_capacity(data.len());
+    let mut copied = 0usize;
     let State { fill, stroke, stack } = state;
     let numbers = |op: &Op| -> Vec<f64> { op.operands.iter().filter_map(Object::as_f64).collect() };
     let convert = |c: [f64; 3], is_stroke: bool| -> Op {
+        if let Some(tint) = settings.tint {
+            return Op::new(op_for(ColourTarget::Rgb, is_stroke), shade(tint, c, is_stroke).into_iter().map(r3).collect());
+        }
         Op::new(op_for(settings.target, is_stroke), components(settings.target, c, settings.preserve_black).into_iter().map(r3).collect())
     };
     let keeps = |space: &Space| match space {
@@ -161,21 +184,21 @@ fn rewrite(data: &[u8], state: &mut State, doc: &Document, cs_res: &Dict, settin
         Space::Tint { exp: None, .. } => settings.keep_unknown_spots,
         _ => false,
     };
-    for op in ops.drain(..) {
-        match op.op.as_slice() {
+    for op in ops(data) {
+        let new = match op.op.as_slice() {
             b"q" => {
                 stack.push((fill.clone(), stroke.clone()));
                 if stack.len() > 512 {
                     stack.remove(0);
                 }
-                out.push(op);
+                None
             }
             b"Q" => {
                 if let Some((f, s)) = stack.pop() {
                     *fill = f;
                     *stroke = s;
                 }
-                out.push(op);
+                None
             }
             b"cs" | b"CS" => {
                 let is_stroke = op.op.as_slice() == b"CS";
@@ -191,7 +214,7 @@ fn rewrite(data: &[u8], state: &mut State, doc: &Document, cs_res: &Dict, settin
                 }
                 if pattern {
                     // Patterns stay what they are (their own content is not converted here).
-                    out.push(op);
+                    None
                 } else {
                     // The space's initial colour, now in the target: black (a tint at full,
                     // DeviceCMYK's 0 0 0 1, ISO 32000-1 8.6.5.5).
@@ -201,8 +224,7 @@ fn rewrite(data: &[u8], state: &mut State, doc: &Document, cs_res: &Dict, settin
                         Space::Cmyk if op.operands.first().is_some_and(|o| device_cmyk(doc, o, cs_res)) => rgb(&space, &[0.0, 0.0, 0.0, 1.0]),
                         _ => rgb(&space, &[]),
                     };
-                    out.push(convert(initial, is_stroke));
-                    count += 1;
+                    Some(convert(initial, is_stroke))
                 }
             }
             b"g" | b"rg" | b"k" | b"G" | b"RG" | b"K" => {
@@ -212,29 +234,29 @@ fn rewrite(data: &[u8], state: &mut State, doc: &Document, cs_res: &Dict, settin
                     b"rg" => Space::Rgb,
                     _ => Space::Cmyk,
                 };
-                let already = matches!(
-                    (settings.target, &space),
-                    (ColourTarget::Gray, Space::Gray) | (ColourTarget::Rgb, Space::Rgb) | (ColourTarget::Cmyk, Space::Cmyk)
-                );
+                let already = settings.tint.is_none()
+                    && matches!(
+                        (settings.target, &space),
+                        (ColourTarget::Gray, Space::Gray) | (ColourTarget::Rgb, Space::Rgb) | (ColourTarget::Cmyk, Space::Cmyk)
+                    );
                 if is_stroke {
                     *stroke = None;
                 } else {
                     *fill = None;
                 }
                 if already {
-                    out.push(op);
+                    None
                 } else {
                     let c = rgb(&space, &numbers(&op));
-                    out.push(convert(c, is_stroke));
-                    count += 1;
+                    Some(convert(c, is_stroke))
                 }
             }
             b"sc" | b"scn" | b"SC" | b"SCN" => {
                 let is_stroke = op.op[0].is_ascii_uppercase();
                 let space = if is_stroke { stroke.clone() } else { fill.clone() };
                 match space {
-                    Some(space) if keeps(&space) => out.push(op),
-                    None | Some(Space::Pattern) if op.operands.iter().any(|o| matches!(o, Object::Name(_))) => out.push(op),
+                    Some(space) if keeps(&space) => None,
+                    None | Some(Space::Pattern) if op.operands.iter().any(|o| matches!(o, Object::Name(_))) => None,
                     None => {
                         // sc after g/rg/k: the device space those set; read the numbers by count.
                         let n = numbers(&op);
@@ -243,20 +265,26 @@ fn rewrite(data: &[u8], state: &mut State, doc: &Document, cs_res: &Dict, settin
                             4 => Space::Cmyk,
                             _ => Space::Rgb,
                         };
-                        out.push(convert(rgb(&space, &n), is_stroke));
-                        count += 1;
+                        Some(convert(rgb(&space, &n), is_stroke))
                     }
-                    Some(Space::Pattern) => out.push(op),
-                    Some(space) => {
-                        out.push(convert(rgb(&space, &numbers(&op)), is_stroke));
-                        count += 1;
-                    }
+                    Some(Space::Pattern) => None,
+                    Some(space) => Some(convert(rgb(&space, &numbers(&op)), is_stroke)),
                 }
             }
-            _ => out.push(op),
+            _ => None,
+        };
+        if let Some(new) = new {
+            count += 1;
+            out.extend_from_slice(data.get(copied..op.span.start).unwrap_or_default());
+            write_op(&new, &mut out);
+            copied = op.span.end;
         }
     }
-    ((count > 0).then(|| serialize_ops(&out)), count)
+    if count == 0 {
+        return (None, 0);
+    }
+    out.extend_from_slice(data.get(copied..).unwrap_or_default());
+    (Some(out), count)
 }
 
 /// Whether `space`'s colours are `target`'s (an indexed space's are its base's).
@@ -393,13 +421,18 @@ fn convert_xobjects(
                     Err(_) => (None, 0),
                 };
                 let inner = convert_xobjects(doc, res.as_ref(), settings, recolour, run, result, true);
-                if new.is_none() && inner.is_none() {
+                let patterns = convert_patterns(doc, res.as_ref(), settings, recolour, run, result);
+                if new.is_none() && inner.is_none() && patterns.is_none() {
                     None
                 } else {
                     let mut form = s.clone();
-                    if let Some(xo) = inner {
+                    if inner.is_some() || patterns.is_some() {
                         let mut res = res.unwrap_or_default();
-                        res.set(b"XObject".to_vec(), Object::Dict(xo));
+                        for (key, dict) in [(&b"XObject"[..], inner), (b"Pattern", patterns)] {
+                            if let Some(dict) = dict {
+                                res.set(key.to_vec(), Object::Dict(dict));
+                            }
+                        }
                         form.dict.set(b"Resources".to_vec(), Object::Dict(res));
                     }
                     if let Some(bytes) = new {
@@ -435,6 +468,73 @@ fn convert_xobjects(
     changed.then_some(repointed)
 }
 
+/// The tiling patterns of `resources` that have colours of their own, in shades of the tint: each a
+/// copy, as another page may draw it too. The `/Pattern` dictionary pointing at the copies.
+fn convert_patterns(
+    doc: &mut Document,
+    resources: Option<&Dict>,
+    settings: &ConvertColours,
+    recolour: &mut ImageRecolour<'_>,
+    run: &mut Run,
+    result: &mut Converted,
+) -> Option<Dict> {
+    settings.tint?;
+    let patterns = resources.and_then(|r| r.get(b"Pattern")).map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned())?;
+    let mut repointed = patterns.clone();
+    let mut changed = false;
+    for (name, o) in patterns.iter() {
+        let Some(r) = o.as_ref() else { continue };
+        let to = match run.done.get(&r) {
+            Some(&to) => to,
+            None => {
+                run.done.insert(r, r);
+                let Some(s) = stream_of(doc, r).filter(|s| s.dict.int(b"PatternType") == Some(1) && s.dict.int(b"PaintType") != Some(2)) else {
+                    continue;
+                };
+                let Ok(data) = s.decoded() else { continue };
+                let mut res = s.dict.get(b"Resources").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()).unwrap_or_default();
+                let cs = cs_resources(doc, Some(&res));
+                let (new, n) = rewrite(&data, &mut State::default(), doc, &cs, settings);
+                result.colours += n;
+                for (key, inner) in [
+                    (&b"XObject"[..], convert_xobjects(doc, Some(&res), settings, recolour, run, result, true)),
+                    (b"Pattern", convert_patterns(doc, Some(&res), settings, recolour, run, result)),
+                ] {
+                    if let Some(inner) = inner {
+                        res.set(key.to_vec(), Object::Dict(inner));
+                    }
+                }
+                let mut dict = s.dict;
+                for k in [&b"Length"[..], b"Filter", b"DecodeParms"] {
+                    dict.remove(k);
+                }
+                dict.set(b"Resources".to_vec(), Object::Dict(res));
+                // A pattern starts in black, whatever it is painted over.
+                let content = [initial_tint(settings), new.unwrap_or(data)].concat();
+                let to = doc.add(Object::Stream(Stream::flate(dict, &content)));
+                run.done.insert(r, to);
+                to
+            }
+        };
+        if to != r {
+            repointed.set(name.clone(), Object::Ref(to));
+            changed = true;
+        }
+    }
+    changed.then_some(repointed)
+}
+
+/// Sets the tint for what is drawn before any colour is set, which is black. Nothing without one.
+fn initial_tint(settings: &ConvertColours) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(tint) = settings.tint {
+        for stroke in [false, true] {
+            write_op(&Op::new(op_for(ColourTarget::Rgb, stroke), tint.iter().map(|v| r3(*v)).collect()), &mut out);
+        }
+    }
+    out
+}
+
 /// Convert the colours on `pages` (0-based). An object that pages not in `pages` also draw is
 /// converted as a copy for these pages, so the others keep their colours.
 pub fn convert_colours(
@@ -462,13 +562,24 @@ pub fn convert_colours(
                 result.colours += n;
                 new.push(bytes);
             }
+            if let (Some(first), Some(data)) = (new.first_mut(), streams.data.first())
+                && settings.tint.is_some()
+            {
+                *first = Some([initial_tint(settings), first.take().unwrap_or_else(|| data.to_vec())].concat());
+            }
             streams.write(doc, page.obj, new)?;
         }
-        if let Some(xo) = convert_xobjects(doc, resources.as_ref(), settings, recolour, &mut run, &mut result, true) {
+        let xobjects = convert_xobjects(doc, resources.as_ref(), settings, recolour, &mut run, &mut result, true);
+        let patterns = convert_patterns(doc, resources.as_ref(), settings, recolour, &mut run, &mut result);
+        if xobjects.is_some() || patterns.is_some() {
             // This page's own resources point at the copies; a resource dictionary other pages
             // share is not changed.
             let mut res = resources.clone().unwrap_or_default();
-            res.set(b"XObject".to_vec(), Object::Dict(xo));
+            for (key, dict) in [(&b"XObject"[..], xobjects), (b"Pattern", patterns)] {
+                if let Some(dict) = dict {
+                    res.set(key.to_vec(), Object::Dict(dict));
+                }
+            }
             doc.update_dict(page.obj, |d| d.set(b"Resources".to_vec(), Object::Dict(res)))?;
         }
         if settings.annotations {

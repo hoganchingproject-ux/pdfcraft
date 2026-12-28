@@ -155,7 +155,7 @@ pub(crate) fn with_live_view(doc: &Document, config: pdfcraft_render::RenderConf
 
 /// Draw the viewer with how fields show now.
 fn use_live_view(doc: &mut Document) {
-    doc.renderer = pdfcraft_render::RenderPool::new(doc.display.clone(), crate::render_threads(), screen_config(doc));
+    doc.renderer = doc.renderer.renewed(doc.display.clone(), crate::render_threads(), screen_config(doc));
 }
 
 /// Turn layers on or off as a script set them (`ocg.state`), as the Layers panel does: how the

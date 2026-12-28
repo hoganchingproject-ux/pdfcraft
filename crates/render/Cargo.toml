@@ -35,6 +35,12 @@ unicode-bidi = "0.3"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
 
+# Whole pages with many paths are drawn on several threads (`raster::PageThreads`).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+craft-pdf = { workspace = true, features = ["raster-threads"] }
+# Notices a damaged file among the drawings kept on disk (`raster::kept`); already in the tree.
+crc32fast = "1.5"
+
 [dev-dependencies]
 # Existing backend-level regressions use the same pinned sources as the shared facade.
 hayro = { workspace = true }

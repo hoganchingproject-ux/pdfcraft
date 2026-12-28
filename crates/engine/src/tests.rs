@@ -11967,6 +11967,40 @@ fn oversized_exports_clamp_and_report_their_dpi_unless_strict() {
     assert!(err.contains("exceeds renderer limits"), "{err}");
 }
 
+/// #623: a sheet past the renderer's limits for one picture (8,192 pixels a side) exports at the
+/// resolution asked for, put together from tiles without a seam or a gap.
+#[test]
+fn a_large_sheet_exports_at_the_resolution_asked_for() {
+    use crate::export::{Exporter, ImageFormat};
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let bytes = s.create_blank(9_000.0, 2_100.0, 1).unwrap();
+    let id = s.open("sheet.pdf", None, bytes, None).unwrap();
+    // A box over the corner where four tiles meet, and one in the page's last corner.
+    for rect in [[4_090.0, 40.0, 4_110.0, 60.0], [8_980.0, 0.0, 9_000.0, 20.0]] {
+        let text = AddedText { rect, text: "MMM".into(), size: 20.0, ..AddedText::default() };
+        s.apply(id, Edit::AddText { page: 0, text }).unwrap();
+    }
+    let src = s.get(id).unwrap().export_source();
+    let mut ex = Exporter::from_source(src.clone());
+    assert!((ex.dpi_used(0, 72.0) - 72.0).abs() < 1e-6);
+    let img = craft_image_codecs::decode(&ex.image(0, 72.0, ImageFormat::Png).unwrap()).unwrap();
+    assert_eq!((img.width(), img.height()), (9_000, 2_100));
+    let pixels = img.as_u8().unwrap();
+    let mut renderer = pdfcraft_render::PageRenderer::new(src.bytes, src.config);
+    for (x, y) in [(4_000, 1_950), (8_800, 1_900), (0, 0)] {
+        let tile = pdfcraft_render::Tile { x, y, w: 200, h: 200 };
+        let drawn = renderer.render(pdfcraft_render::RenderRequest { scale: 1.0, tile: Some(tile), ..Default::default() });
+        for row in 0..150usize {
+            for col in 0..200usize {
+                let (at, of) = ((row * 200 + col) * 4, ((y as usize + row) * 9_000 + x as usize + col) * 3);
+                // Another tile origin rounds an antialiased edge a shade differently.
+                let same = pixels[of..of + 3].iter().zip(&drawn.rgba[at..at + 3]).all(|(a, b)| a.abs_diff(*b) <= 2);
+                assert!(same, "pixel {col}, {row} of the part at {x}, {y}");
+            }
+        }
+    }
+}
+
 #[test]
 fn mixed_object_moves_are_one_undo_step_and_survive_save_reopen() {
     let (mut s, id) = session_with(1);

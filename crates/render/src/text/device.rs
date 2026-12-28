@@ -50,6 +50,9 @@ pub(super) struct TextDevice {
     partial_replacement: bool,
     /// What is left of [`MAX_ACTUAL_TEXT`] for this page.
     actual_budget: usize,
+    in_annotations: bool,
+    /// Whether the annotations have text of any kind.
+    annotation_text: bool,
 }
 
 /// An `/ActualText` replacement: the glyph standing for it in `TextDevice::glyphs` (none for an
@@ -336,6 +339,8 @@ impl TextDevice {
             actual_cropped: false,
             partial_replacement: false,
             actual_budget: MAX_ACTUAL_TEXT,
+            in_annotations: false,
+            annotation_text: false,
         }
     }
 
@@ -572,6 +577,7 @@ impl<'a> Device<'a> for TextDevice {
     }
     fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
     fn draw_glyph(&mut self, glyph: &Glyph<'a>, transform: Affine, glyph_transform: Affine, _: &Paint<'a>, mode: &GlyphDrawMode) {
+        self.annotation_text |= self.in_annotations;
         if self.excluded_depth.is_some() || (self.filter.images && matches!(mode, GlyphDrawMode::Invisible)) {
             self.actual_filtered |= self.actual.is_some();
             return;
@@ -691,6 +697,7 @@ impl<'a> Device<'a> for TextDevice {
         }
     }
     fn actual_text(&mut self, text: &[u8]) {
+        self.annotation_text |= self.in_annotations;
         // A replacement nested in another is already covered by the outer one.
         if self.actual.is_none() && self.excluded_depth.is_none() && text.len() <= self.actual_budget {
             let raw = text.len();
@@ -719,6 +726,10 @@ impl<'a> Device<'a> for TextDevice {
         // A replacement the page content never closed ends with it: the annotations drawn next
         // are not part of it.
         self.end_actual_text(false);
+        self.in_annotations = true;
+    }
+    fn end_annotations(&mut self) {
+        self.in_annotations = false;
     }
 }
 
@@ -727,7 +738,25 @@ pub(crate) fn extract_page(pdf: &Pdf, page: usize, settings: &InterpreterSetting
     extract_page_filtered(pdf, page, settings, TextFilter::default()).ok()
 }
 
+/// The text of `page`, or `None` when it is no page; and whether its annotations have none, so that
+/// it stays as it is while only they change and still have none.
+pub(crate) fn extract_page_noting_annotations(pdf: &Pdf, page: usize, settings: &InterpreterSettings) -> (Option<PageText>, bool) {
+    let mut content_only = false;
+    let text = extract_page_with(pdf, page, settings, TextFilter::default(), &mut content_only).ok();
+    (text, content_only)
+}
+
 pub(crate) fn extract_page_filtered(pdf: &Pdf, page: usize, settings: &InterpreterSettings, filter: TextFilter) -> Result<PageText, String> {
+    extract_page_with(pdf, page, settings, filter, &mut false)
+}
+
+fn extract_page_with(
+    pdf: &Pdf,
+    page: usize,
+    settings: &InterpreterSettings,
+    filter: TextFilter,
+    content_only: &mut bool,
+) -> Result<PageText, String> {
     let pages = pdf.pages();
     let p = pages.get(page).ok_or("the page could not be read")?;
     let (w, h) = p.render_dimensions();
@@ -759,6 +788,7 @@ pub(crate) fn extract_page_filtered(pdf: &Pdf, page: usize, settings: &Interpret
     interpret_page(p, &mut ctx, &mut dev);
     // A replacement the content never closed ends with the page.
     dev.finish();
+    *content_only = !dev.annotation_text;
     if dev.partial_replacement {
         return Err("a replacement text span mixes included and excluded content; disable the exclusions to count this page".into());
     }

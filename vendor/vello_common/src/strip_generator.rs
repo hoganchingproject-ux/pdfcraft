@@ -93,7 +93,7 @@ impl StripStorage {
 
 /// PdfCraft patch (2): the most coverage (alpha) values a strip index can reach (31 bits; the
 /// top bit of [`Strip`]'s packed index is its fill-gap flag).
-const MAX_ALPHAS: usize = 1 << 31;
+pub const MAX_ALPHAS: usize = 1 << 31;
 
 /// An object for easily generating strips for a filled/stroked path.
 #[derive(Debug)]

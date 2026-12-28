@@ -51,6 +51,7 @@ pub mod optimizer;
 pub mod overlay;
 mod page_filter;
 mod pictures;
+pub mod plan_overlay;
 pub mod print_raster;
 pub mod printcheck;
 mod protection;

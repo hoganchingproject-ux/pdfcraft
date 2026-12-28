@@ -9,7 +9,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError, mpsc};
 
-use pdfcraft_render::{PageRenderer, RenderRequest, RequestKind};
+use pdfcraft_render::{PageRenderer, RenderConfig, RenderRequest, RequestKind, SharedPages, Tile};
 
 use crate::Document;
 
@@ -20,13 +20,90 @@ const MAX_IMAGE_WORKERS: usize = 8;
 /// on fewer workers; a page over the cap still exports, on one worker, as it did before.
 const IMAGE_MEMORY: f64 = 1024.0 * 1024.0 * 1024.0;
 
-/// Page `page` drawn at `dpi` and encoded as `format`, saying it was drawn at `used` dpi.
-fn draw_image(renderer: &mut PageRenderer, page: usize, dpi: f64, format: ImageFormat, used: f64) -> Result<Vec<u8>, String> {
-    let r = renderer.render(RenderRequest { page, scale: (dpi.clamp(18.0, 1200.0) / 72.0) as f32, ..Default::default() });
-    if let Some(e) = r.error {
-        return Err(format!("page {}: {e}", page + 1));
+/// The most pixels of an exported page, and the longest side: an A0 sheet at 300 dpi is 14,043 by
+/// 9,933 pixels. In the browser memory is short, and the renderer's own limits hold.
+const MAX_EXPORT_PIXELS: f64 = 150.0e6;
+const MAX_EXPORT_SIDE: f64 = 32_768.0;
+/// The tiles a page past the renderer's limits is drawn in.
+const EXPORT_TILE: (u32, u32) = (4096, 2048);
+
+/// The scale nearest `scale` that a page of `size` points is exported at.
+fn export_scale((w, h): (f32, f32), scale: f32) -> f32 {
+    let whole = pdfcraft_render::effective_scale(w, h, scale);
+    if whole >= scale || cfg!(target_arch = "wasm32") {
+        return whole;
     }
-    encode_image(r.width, r.height, &r.rgba, format, used)
+    let (w, h) = (f64::from(w.max(1.0)), f64::from(h.max(1.0)));
+    let most = (MAX_EXPORT_SIDE / w.max(h)).min((MAX_EXPORT_PIXELS / (w * h)).sqrt());
+    if most.is_finite() { scale.min(most as f32).max(whole) } else { whole }
+}
+
+/// A page's pixels, as the renderer drew them or, for one drawn in tiles, over white.
+enum Drawn {
+    Whole(pdfcraft_render::RenderedPage),
+    Tiled { width: u32, height: u32, rgb: Vec<u8> },
+}
+
+/// Page `page` drawn at `dpi`, in tiles from `shared` when it is too large to draw at once.
+fn draw(
+    renderer: &mut PageRenderer,
+    shared: &SharedPages,
+    page: usize,
+    size: Option<(f32, f32)>,
+    dpi: f64,
+    config: &RenderConfig,
+) -> Result<Drawn, String> {
+    let asked = (dpi.clamp(18.0, 1200.0) / 72.0) as f32;
+    let failed = |e: String| format!("page {}: {e}", page + 1);
+    let scale = size.map_or(asked, |size| export_scale(size, asked));
+    let tiled = size.filter(|&(w, h)| pdfcraft_render::effective_scale(w, h, scale) < scale);
+    // Tiles are put together without their transparency. A page that must not be drawn smaller
+    // than asked is left to the renderer, which says so.
+    let Some((w, h)) = tiled.filter(|_| !config.transparent && !(config.reject_oversize && scale < asked)) else {
+        let r = renderer.render(RenderRequest { page, scale: asked, ..Default::default() });
+        return match r.error {
+            Some(e) => Err(failed(e)),
+            None => Ok(Drawn::Whole(r)),
+        };
+    };
+    let (width, height) = (pdfcraft_render::device_pixels(w, scale), pdfcraft_render::device_pixels(h, scale));
+    let too_large = || failed(format!("a {width}×{height} picture is too large to export"));
+    let row = usize::try_from(width).ok().and_then(|w| w.checked_mul(3)).ok_or_else(too_large)?;
+    let bytes = usize::try_from(height).ok().and_then(|h| h.checked_mul(row)).ok_or_else(too_large)?;
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(bytes).map_err(|_| too_large())?;
+    rgb.resize(bytes, 255);
+    let (tile_w, tile_h) = EXPORT_TILE;
+    for (y, band) in (0..height).step_by(tile_h as usize).zip(rgb.chunks_mut(row * tile_h as usize)) {
+        for x in (0..width).step_by(tile_w as usize) {
+            let tile = Tile { x, y, w: tile_w.min(width - x), h: tile_h.min(height - y) };
+            let r = renderer.render_shared(RenderRequest { page, scale, tile: Some(tile), ..Default::default() }, shared, &|| false);
+            if let Some(e) = r.error {
+                return Err(failed(e));
+            }
+            let drawn = over_white(&r.rgba);
+            for (line, out) in drawn.chunks_exact(tile.w as usize * 3).zip(band.chunks_exact_mut(row)) {
+                if let Some(out) = out.get_mut(x as usize * 3..).and_then(|out| out.get_mut(..line.len())) {
+                    out.copy_from_slice(line);
+                }
+            }
+        }
+    }
+    Ok(Drawn::Tiled { width, height, rgb })
+}
+
+impl Drawn {
+    /// The picture encoded as `format`, saying it was drawn at `dpi`.
+    fn encode(self, format: ImageFormat, dpi: f64) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Whole(r) => encode_image(r.width, r.height, &r.rgba, format, dpi),
+            Self::Tiled { width, height, rgb } => match format {
+                ImageFormat::Png => png_of(width, height, craft_image_codecs::ChannelLayout::Rgb, rgb),
+                ImageFormat::Jpeg { quality } => jpeg_of(width, height, rgb, quality, dpi),
+                ImageFormat::Tiff => tiff_of(width, height, rgb, dpi),
+            },
+        }
+    }
 }
 
 /// Tells the workers of [`Exporter::images`] to stop when dropped.
@@ -47,6 +124,8 @@ impl Drop for StopWorkers<'_> {
 /// Renders and extracts pages of one document state.
 pub struct Exporter {
     renderer: PageRenderer,
+    /// What drawing one tile of a heavy page read of it, for the next.
+    shared: SharedPages,
     /// What the renderer draws, for the extra renderers [`Exporter::images`] starts.
     bytes: std::sync::Arc<Vec<u8>>,
     config: pdfcraft_render::RenderConfig,
@@ -110,12 +189,13 @@ impl Exporter {
         Self::from_source(doc.export_source())
     }
 
-    /// An exporter that draws a page too large for the renderer's size limits at the largest
+    /// An exporter that draws a page too large for the export's size limits at the largest
     /// resolution they allow, as the interactive Export does; [`Exporter::dpi_used`] says at what.
     /// A source whose `config.reject_oversize` is set refuses such pages instead.
     pub fn from_source(src: ExportSource) -> Self {
         Self {
             renderer: PageRenderer::new(src.bytes.clone(), src.config.clone()),
+            shared: SharedPages::for_export(src.bytes.clone()),
             bytes: src.bytes,
             config: src.config,
             pages: src.pages,
@@ -124,11 +204,12 @@ impl Exporter {
     }
 
     /// The resolution page `page` is actually exported at when asked for `dpi`: lower than asked
-    /// when the page is too large for the renderer's size limits at that resolution.
+    /// when the page is too large for the export's size limits at that resolution.
     pub fn dpi_used(&self, page: usize, dpi: f64) -> f64 {
         let dpi = dpi.clamp(18.0, 1200.0);
         match self.sizes.get(page) {
-            Some(&(w, h)) => f64::from(pdfcraft_render::effective_scale(w, h, (dpi / 72.0) as f32)) * 72.0,
+            Some(&size) if self.config.transparent => f64::from(pdfcraft_render::effective_scale(size.0, size.1, (dpi / 72.0) as f32)) * 72.0,
+            Some(&size) => f64::from(export_scale(size, (dpi / 72.0) as f32)) * 72.0,
             None => dpi,
         }
     }
@@ -137,22 +218,17 @@ impl Exporter {
         if page < self.pages { Ok(()) } else { Err(format!("page {} does not exist", page + 1)) }
     }
 
-    /// Page `page` (0-based) as a PNG at `dpi`, at most the renderer's size limits allow (see
+    /// Page `page` (0-based) as a PNG at `dpi`, at most the export's size limits allow (see
     /// [`Exporter::dpi_used`]); refused instead when the source asked for `reject_oversize`.
     pub fn png(&mut self, page: usize, dpi: f64) -> Result<Vec<u8>, String> {
-        self.check(page)?;
-        let r = self.renderer.render(RenderRequest { page, scale: (dpi.clamp(18.0, 1200.0) / 72.0) as f32, ..Default::default() });
-        if let Some(e) = r.error {
-            return Err(format!("page {}: {e}", page + 1));
-        }
-        encode_png(r.width, r.height, &r.rgba)
+        self.image(page, dpi, ImageFormat::Png)
     }
 
     /// Page `page` as an image file of `format`, which says the resolution it was drawn at.
     pub fn image(&mut self, page: usize, dpi: f64, format: ImageFormat) -> Result<Vec<u8>, String> {
         self.check(page)?;
         let used = self.dpi_used(page, dpi);
-        draw_image(&mut self.renderer, page, dpi, format, used)
+        draw(&mut self.renderer, &self.shared, page, self.sizes.get(page).copied(), dpi, &self.config)?.encode(format, used)
     }
 
     /// Pages `pages` as image files of `format`, handed to `sink` in order with their page
@@ -191,7 +267,7 @@ impl Exporter {
         }
         let used: Vec<f64> = pages.iter().map(|p| self.dpi_used(*p, dpi)).collect();
         let count = self.pages;
-        let (bytes, config) = (&self.bytes, &self.config);
+        let (bytes, config, shared, sizes) = (&self.bytes, &self.config, &self.shared, &self.sizes);
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         // How many pages `sink` has taken; a worker waits while its page is `workers` past it.
@@ -221,8 +297,10 @@ impl Exporter {
                                 break;
                             }
                             let img = if page < count {
-                                catch_unwind(AssertUnwindSafe(|| draw_image(renderer, page, dpi, format, used)))
-                                    .unwrap_or_else(|_| Err(format!("page {}: the export crashed", page + 1)))
+                                catch_unwind(AssertUnwindSafe(|| {
+                                    draw(renderer, shared, page, sizes.get(page).copied(), dpi, config)?.encode(format, used)
+                                }))
+                                .unwrap_or_else(|_| Err(format!("page {}: the export crashed", page + 1)))
                             } else {
                                 Err(format!("page {} does not exist", page + 1))
                             };
@@ -354,6 +432,10 @@ pub fn encode_png(width: u32, height: u32, premultiplied: &[u8]) -> Result<Vec<u
         }
         (craft_image_codecs::ChannelLayout::Rgba, rgba)
     };
+    png_of(width, height, layout, data)
+}
+
+fn png_of(width: u32, height: u32, layout: craft_image_codecs::ChannelLayout, data: Vec<u8>) -> Result<Vec<u8>, String> {
     let img = craft_image_codecs::Image::from_u8(width, height, layout, data).map_err(|e| e.to_string())?;
     let opts = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
     craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &opts).map_err(|e| e.to_string())
@@ -420,7 +502,10 @@ fn over_white(premultiplied: &[u8]) -> Vec<u8> {
 /// Premultiplied RGBA → baseline JPEG at `dpi` (pages are opaque: transparency becomes white paper).
 pub fn encode_jpeg(width: u32, height: u32, premultiplied: &[u8], quality: u8, dpi: f64) -> Result<Vec<u8>, String> {
     check_raster(width, height, premultiplied)?;
-    let rgb = over_white(premultiplied);
+    jpeg_of(width, height, over_white(premultiplied), quality, dpi)
+}
+
+fn jpeg_of(width: u32, height: u32, rgb: Vec<u8>, quality: u8, dpi: f64) -> Result<Vec<u8>, String> {
     let mut img = craft_image_codecs::Image::from_u8(width, height, craft_image_codecs::ChannelLayout::Rgb, rgb).map_err(|e| e.to_string())?;
     let d = dpi.round() as f32;
     img.meta.dpi = Some((d, d));
@@ -431,7 +516,10 @@ pub fn encode_jpeg(width: u32, height: u32, premultiplied: &[u8], quality: u8, d
 /// Premultiplied RGBA → TIFF (RGB, LZW-compressed) at `dpi`.
 pub fn encode_tiff(width: u32, height: u32, premultiplied: &[u8], dpi: f64) -> Result<Vec<u8>, String> {
     check_raster(width, height, premultiplied)?;
-    let rgb = over_white(premultiplied);
+    tiff_of(width, height, over_white(premultiplied), dpi)
+}
+
+fn tiff_of(width: u32, height: u32, rgb: Vec<u8>, dpi: f64) -> Result<Vec<u8>, String> {
     let mut img = craft_image_codecs::Image::from_u8(width, height, craft_image_codecs::ChannelLayout::Rgb, rgb).map_err(|e| e.to_string())?;
     let d = dpi as f32;
     img.meta.dpi = Some((d, d));
