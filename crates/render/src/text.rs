@@ -817,7 +817,7 @@ use device::{MAX_REDRAW_TEXT, REDRAW_TEXT_BYTES, Replaced, TextDevice, ligature_
 pub(crate) use device::{extract_page, extract_page_filtered, extract_page_noting_annotations};
 pub use layout::layout;
 #[cfg(test)]
-use layout::{from_upright, to_upright};
+use layout::{SEGMENT_PAIRS, from_upright, to_upright};
 use layout::{is_rtl, union};
 use order::barcode_rows;
 #[cfg(test)]

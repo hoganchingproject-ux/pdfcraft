@@ -1142,7 +1142,7 @@ mod tests {
         h.get_by_label_contains("Optimizing… image 4 of 10");
 
         h.get_by_label("Cancel").click();
-        h.run_steps(2);
+        h.run_steps(3);
         assert!(progress.cancelled(), "the worker was asked to stop");
         assert!(h.query_all_by_label("Optimizing, Cancelling…").next().is_some());
         assert!(h.query_by_label("Cancel").is_none(), "Cancel is not offered twice");

@@ -308,6 +308,12 @@ impl PdfCraftApp {
         self.session.set_field_highlight(on);
     }
 
+    /// Whether a script message or failure waits and no script notice is on screen before it, so the
+    /// next pass posts it ([`Self::script_tick`]).
+    pub(crate) fn script_message_due(&self) -> bool {
+        self.script_shown.is_none() && (!self.script_messages.is_empty() || self.script_failure.is_some())
+    }
+
     /// Post the next waiting script message, or, once none waits, a notice of how many the queue had
     /// no room for. False when there is neither.
     pub fn next_script_message(&mut self, ctx: &egui::Context) -> bool {
@@ -407,7 +413,7 @@ impl PdfCraftApp {
             self.handle_js(ctx, id, out);
         }
         // A message queued before the window had a context is posted on the first pass.
-        if self.script_shown.is_none() && (!self.script_messages.is_empty() || self.script_failure.is_some()) {
+        if self.script_message_due() {
             // Requests from the same script may already have queued notices; post those first.
             crate::notices::post_queued(self, ctx);
             self.next_script_message(ctx);

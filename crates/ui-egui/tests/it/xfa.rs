@@ -296,7 +296,9 @@ fn xfa_enter_and_exit_scripts_run_whenever_the_focus_moves() {
     assert_eq!(counts(&h), ("4".into(), "4".into()));
     // Leaving `quiet` shows its message.
     assert_eq!(focus(&h).as_deref(), Some("quiet"));
-    press(&mut h, Modifiers::NONE, Key::Escape);
+    // Only the passes the app asks for are run: a message that waited for the next input would not show.
+    h.key_press_modifiers(Modifiers::NONE, Key::Escape);
+    h.run_ok();
     assert!(h.query_by_label_contains("left quiet").is_some(), "console: {:?}", h.state().js_console.log);
 }
 

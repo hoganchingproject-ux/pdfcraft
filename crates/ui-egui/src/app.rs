@@ -1002,7 +1002,9 @@ impl PdfCraftApp {
         dialogs::show(self, ui);
         crate::notices::show(self, ui);
         // A notice or progress change made after the notices' turn (a finished job's result) is posted next pass: ask for it.
-        if !self.posted_notices.is_empty() || !self.progress_requests.is_empty() {
+        // So is a form script's message (`script_tick`; a hidden window keeps it until it shows).
+        let script_message = self.script_message_due() && ctx.input(|i| i.viewport().occluded != Some(true));
+        if !self.posted_notices.is_empty() || !self.progress_requests.is_empty() || script_message {
             ctx.request_repaint();
         }
         for view in &mut self.views {

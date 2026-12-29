@@ -199,12 +199,12 @@ unset_env = ["CRAFT_FONTS_DIR", "CRAFT_FONTS_REQUIRED", "CRAFT_I18N_DIR", "CRAFT
 # BEGIN port-kit framework patch
 [patch.crates-io]
 krilla = { git = "https://github.com/storytold/craft-libs", rev = "7c33613bb36839aa0d4a471174e29d14babd4b26" }
-hayro = { git = "https://github.com/hoganchingproject-ux/craft-libs", rev = "69f59e60bcb82a46bcb3988100f1ccf91c95d6ff" }
-hayro-interpret = { git = "https://github.com/hoganchingproject-ux/craft-libs", rev = "69f59e60bcb82a46bcb3988100f1ccf91c95d6ff" }
-hayro-syntax = { git = "https://github.com/hoganchingproject-ux/craft-libs", rev = "69f59e60bcb82a46bcb3988100f1ccf91c95d6ff" }
-hayro-jbig2 = { git = "https://github.com/hoganchingproject-ux/craft-libs", rev = "69f59e60bcb82a46bcb3988100f1ccf91c95d6ff" }
-hayro-cmap = { git = "https://github.com/hoganchingproject-ux/craft-libs", rev = "69f59e60bcb82a46bcb3988100f1ccf91c95d6ff" }
-hayro-postscript = { git = "https://github.com/hoganchingproject-ux/craft-libs", rev = "69f59e60bcb82a46bcb3988100f1ccf91c95d6ff" }
+hayro = { git = "https://github.com/hoganchingproject-ux/craft-libs", rev = "2828a03495ed694bb1cce2753518f96c0c3f232d" }
+hayro-interpret = { git = "https://github.com/hoganchingproject-ux/craft-libs", rev = "2828a03495ed694bb1cce2753518f96c0c3f232d" }
+hayro-syntax = { git = "https://github.com/hoganchingproject-ux/craft-libs", rev = "2828a03495ed694bb1cce2753518f96c0c3f232d" }
+hayro-jbig2 = { git = "https://github.com/hoganchingproject-ux/craft-libs", rev = "2828a03495ed694bb1cce2753518f96c0c3f232d" }
+hayro-cmap = { git = "https://github.com/hoganchingproject-ux/craft-libs", rev = "2828a03495ed694bb1cce2753518f96c0c3f232d" }
+hayro-postscript = { git = "https://github.com/hoganchingproject-ux/craft-libs", rev = "2828a03495ed694bb1cce2753518f96c0c3f232d" }
 linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "7c33613bb36839aa0d4a471174e29d14babd4b26" }
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
 emath = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
@@ -228,4 +228,4 @@ vello_cpu = { path = "vendor/vello_cpu" }
 # END port-kit framework patch
 
 [patch."https://github.com/storytold/craft-libs"]
-craft-pdf = { git = "https://github.com/hoganchingproject-ux/craft-libs", rev = "69f59e60bcb82a46bcb3988100f1ccf91c95d6ff" }
+craft-pdf = { git = "https://github.com/hoganchingproject-ux/craft-libs", rev = "2828a03495ed694bb1cce2753518f96c0c3f232d" }

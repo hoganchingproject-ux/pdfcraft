@@ -47,7 +47,7 @@ fn store(ctx: &Context) -> Thumbnails<(u64, usize)> {
 pub(super) fn beside(ctx: &Context, view: u64) -> HashSet<u64> {
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|data| {
-        let shown = data.get_temp_mut_or_default::<HashMap<u64, u64>>(egui::Id::new("pdfcraft-views-shown"));
+        let shown = data.get_temp_mut_or_default::<HashMap<u64, u64>>(egui::Id::unique("pdfcraft-views-shown"));
         shown.insert(view, pass);
         shown.retain(|_, last| pass.saturating_sub(*last) <= 3);
         shown.keys().copied().filter(|other| *other != view).collect()

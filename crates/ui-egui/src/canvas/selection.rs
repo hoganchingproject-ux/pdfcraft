@@ -6,7 +6,9 @@ use craft::pages::ui::{PageBody, PageTextSource, PageTexts, TextSelection, TextS
 use craft::ui::buttons::IconButton;
 use craft::ui::canvas_controls::TaskBar;
 use craft::ui::contract::{Props as _, Show as _};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Weak;
 
 /// The text layer of a page that could not be read: a page with nothing to select, which a selection across
 /// pages passes over.
@@ -17,6 +19,8 @@ static NO_TEXT: PageText = PageText { glyphs: Vec::new(), line_of: Vec::new(), s
 /// points and rectangles are mapped between the two here, along with `f32` to `f64`.
 pub(crate) struct AppText<'a> {
     text: &'a PageText,
+    /// The same as it is kept, when it is: what is worked out of it is worked out once.
+    kept: Option<&'a Arc<PageText>>,
     /// The view rotation in degrees, 0 to 359.
     rotation: i32,
     /// The page's size in view space.
@@ -34,6 +38,7 @@ impl<'a> AppText<'a> {
     pub(crate) fn new(text: &'a PageText, rotation: i32, size: (f32, f32), footer_percent: u8) -> Self {
         Self {
             text,
+            kept: None,
             bottom: selection_bottom(size.1, footer_percent),
             rotation: rotation.rem_euclid(360),
             size: (f64::from(size.0), f64::from(size.1)),
@@ -82,6 +87,22 @@ impl<'a> AppText<'a> {
     }
 }
 
+/// Glyphs that follow each other are mostly close together: the pointer is tested on this many at once. A drawing has
+/// a hundred thousand of them, and the pointer is over the page in every frame of a move.
+const RUN: usize = 64;
+
+thread_local! {
+    /// The boxes around each [`RUN`] of glyphs of the page the pointer was last over.
+    static RUN_BOXES: RefCell<Option<(Weak<PageText>, Vec<[f32; 4]>)>> = const { RefCell::new(None) };
+}
+
+/// The box around `glyphs`.
+fn box_of(glyphs: &[pdfcraft_render::TextGlyph]) -> [f32; 4] {
+    glyphs.iter().fold([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], |b, g| {
+        [b[0].min(g.rect[0]), b[1].min(g.rect[1]), b[2].max(g.rect[2]), b[3].max(g.rect[3])]
+    })
+}
+
 impl PageTextSource for AppText<'_> {
     fn glyph_count(&self) -> usize {
         self.text.glyphs.len()
@@ -94,7 +115,21 @@ impl PageTextSource for AppText<'_> {
 
     fn glyph_box_at(&self, p: Point) -> Option<usize> {
         let (x, y) = self.to_view(p);
-        self.text.glyphs.iter().position(|g| g.above(self.bottom) && g.rect[0] <= x && x <= g.rect[2] && g.rect[1] <= y && y <= g.rect[3])
+        let holds = |r: &[f32; 4]| r[0] <= x && x <= r[2] && r[1] <= y && y <= r[3];
+        let glyphs = &self.text.glyphs;
+        let Some(text) = self.kept.filter(|_| glyphs.len() > 4 * RUN) else {
+            return glyphs.iter().position(|g| holds(&g.rect) && g.above(self.bottom));
+        };
+        RUN_BOXES.with_borrow_mut(|kept| {
+            // The weak pointer holds the address, so that no other text can have it.
+            if !kept.as_ref().is_some_and(|(of, _)| of.as_ptr() == Arc::as_ptr(text)) {
+                *kept = Some((Arc::downgrade(text), glyphs.chunks(RUN).map(box_of).collect()));
+            }
+            let boxes = kept.iter().flat_map(|(_, boxes)| boxes);
+            boxes.zip(glyphs.chunks(RUN)).enumerate().filter(|(_, (all, _))| holds(all)).find_map(|(n, (_, run))| {
+                run.iter().position(|g| holds(&g.rect) && g.above(self.bottom)).map(|i| n * RUN + i)
+            })
+        })
     }
 
     fn line_rects(&self, glyphs: Range<usize>) -> Vec<kurbo::Rect> {
@@ -152,7 +187,7 @@ impl<'a> DocTexts<'a> {
     ) -> Self {
         let rotation = rotation.into();
         let size = |page: usize| sizes.get(page).copied().unwrap_or_default();
-        let mut pages: HashMap<usize, AppText<'a>> = texts.iter().map(|(&p, t)| (p, AppText::new(t, rotation, size(p), footer_percent))).collect();
+        let mut pages: HashMap<usize, AppText<'a>> = texts.iter().map(|(&p, t)| (p, AppText { kept: Some(t), ..AppText::new(t, rotation, size(p), footer_percent) })).collect();
         for &p in failed {
             pages.entry(p).or_insert_with(|| AppText::new(&NO_TEXT, rotation, size(p), footer_percent));
         }
@@ -671,6 +706,32 @@ mod tests {
         assert_eq!(layer.line_rects(0..3), [layer.shown_rect(text.glyphs[0].rect), layer.shown_rect(text.glyphs[2].rect)]);
         assert_eq!(layer.text_of(0..3), "First\nLast");
         assert_eq!(AppText::new(&text, 90, (200., 200.), 10).text_of(0..3), text.text_of(0..3));
+    }
+
+    /// On a page of many glyphs the pointer finds the same one as when each is looked at, also after the text changed.
+    #[test]
+    fn the_glyph_under_the_pointer_is_the_first_that_holds_it() {
+        let glyph = |i: usize, shift: f32| {
+            let (x, y) = ((i * 37 % 500) as f32 + shift, (i * 91 % 400) as f32);
+            pdfcraft_render::TextGlyph { text: "x".into(), rect: [x, y, x + 9., y + 7.], quad: [[x, y]; 4], direction: [1., 0.] }
+        };
+        for shift in [0., 3.] {
+            let n = 3000;
+            let glyphs: Vec<_> = (0..n).map(|i| glyph(i, shift)).collect();
+            let text = PageText { glyphs, line_of: vec![0; n], space_before: vec![false; n], truncated: false };
+            let texts = HashMap::from([(0, Arc::new(text))]);
+            for footer in [0, 20] {
+                let doc = DocTexts::new(&texts, &HashSet::new(), 0, &[(600., 420.)], footer);
+                let (kept, plain) = (doc.app(0).unwrap(), AppText::new(&texts[&0], 0, (600., 420.), footer));
+                let mut found = 0;
+                for i in 0..4000 {
+                    let at = Point::new(f64::from(i * 53 % 600), f64::from(i * 29 % 420));
+                    assert_eq!(kept.glyph_box_at(at), plain.glyph_box_at(at), "at {at:?}");
+                    found += usize::from(kept.glyph_box_at(at).is_some());
+                }
+                assert!((500..4000).contains(&found), "{found} on a glyph");
+            }
+        }
     }
 
     /// A selection that covers a page whose text is not read yet gives no text: a copy waits instead of copying short.

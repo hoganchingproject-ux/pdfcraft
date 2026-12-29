@@ -356,4 +356,29 @@ mod tests {
         assert!(at(Priority::NEAR, 700.0, 1000.0) > at(Priority::NEAR, 700.0, 1500.0));
         assert!(at(Priority::NEAR, 9000.0, 9000.0) >= Priority::NEAR && at(Priority::VISIBLE, 9000.0, 0.0) >= Priority::VISIBLE);
     }
+
+    /// Moving the view with the pointer over the page builds the window once for each frame.
+    #[test]
+    fn a_frame_of_a_move_is_one_pass() {
+        let (mut h, jobs) = window();
+        rest(&mut h, &jobs);
+        h.state_mut().views[0].view.zoom_step(true, &craft::behavior::ZoomScheme::PHOTOSHOP);
+        h.run_steps(2);
+        h.state_mut().views[0].view.zoom = 5.0;
+        h.hover_at(egui::pos2(600.0, 450.0));
+        rest(&mut h, &jobs);
+        let before = (h.ctx.cumulative_frame_nr(), h.ctx.cumulative_pass_nr());
+        for _ in 0..12 {
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -20.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Unknown,
+            });
+            h.run_steps(1);
+        }
+        let (frames, passes) = (h.ctx.cumulative_frame_nr() - before.0, h.ctx.cumulative_pass_nr() - before.1);
+        assert!(passes <= frames + 1, "{passes} passes for {frames} frames");
+    }
 }

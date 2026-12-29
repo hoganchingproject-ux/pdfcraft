@@ -91,7 +91,11 @@ pub(crate) fn show(
         let shape = under
             .filter(|a| !selected.contains(&a.id) && matches!(tool, QuickTool::Select | QuickTool::Fill(_)) && reached.iter().any(|r| r.id == a.id))
             .map(|a| hover_shape(a, &markers, icon_side));
-        HoverOutline::new(tl!("Comment under the pointer"), shape).show(ui);
+        // Placed, and only when there is one: shown in the flow it moves the layout around it in every other pass, and the
+        // whole window runs again for that.
+        if shape.is_some() {
+            HoverOutline::new(tl!("Comment under the pointer"), shape).show_at(ui, body.rect);
+        }
     }
 }
 

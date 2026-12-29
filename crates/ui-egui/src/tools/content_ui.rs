@@ -782,7 +782,7 @@ fn item_controls(
         && let Some(a) = text_at(i)
     {
         let outline = HoverShape::Rect(doc_rect(&body.view, frame, a.content.rect()));
-        let _ = HoverOutline::new(tl!("Added text"), Some(outline)).show(ui);
+        let _ = HoverOutline::new(tl!("Added text"), Some(outline)).show_at(ui, body.rect);
     }
     let (index, item) = selected?;
     let applied = item.content.rect();

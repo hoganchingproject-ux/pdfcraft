@@ -751,12 +751,16 @@ mod tests {
         h.state_mut().reduce_file_size(&ctx_h);
         confirm_reduction(&mut h);
         assert!(h.state().optimize_run.is_some(), "the first run is waiting for its job");
+        // What the first run says is announced before, on its own.
+        h.step();
         let ctx_h = h.ctx.clone();
         h.state_mut().reduce_file_size(&ctx_h);
-        // The live region announces the notice only in the frame that first shows it.
-        h.step();
-        h.get_by_role_and_label(egui::accesskit::Role::Status, "Optimization is already running");
-        h.step();
+        // The live region announces the notice only in the frame that first shows it, the first or second from here.
+        let announced = (0..4).filter(|_| {
+            h.step();
+            h.query_by_role_and_label(egui::accesskit::Role::Status, "Optimization is already running").is_some()
+        });
+        assert_eq!(announced.count(), 1, "announced once");
         assert!(h.state().reduce_target.is_none(), "no second quality chooser");
         assert_eq!(files.requests().len(), 1, "no second question");
     }
