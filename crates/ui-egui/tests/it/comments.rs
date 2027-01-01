@@ -5961,3 +5961,66 @@ fn moving_the_pointer_over_a_page_lays_the_window_out_once_a_frame() {
         assert!(passes.iter().all(|&n| n == 1), "layouts per frame {what}: {passes:?}");
     }
 }
+
+/// Match properties (Revu's Format Painter, Ctrl+Shift+C on Windows): every comment clicked after the selected one takes
+/// its look, each as one undo step, until Escape; what a kind does not have stays as it was.
+#[test]
+fn match_properties_gives_the_look_to_each_comment_clicked() {
+    use pdfcraft_engine::{Edit, NewAnnotation, Shape, Style};
+    let mut h = harness(|_| {});
+    let id = h.state().views[0].id;
+    let ctx_h = h.ctx.clone();
+    let shapes = [
+        Shape::Rectangle { rect: [20.0, 20.0, 60.0, 60.0] },
+        Shape::Oval { rect: [100.0, 20.0, 140.0, 60.0] },
+        Shape::Line { from: [20.0, 100.0], to: [140.0, 100.0], start: pdfcraft_engine::LineEnding::None, end: pdfcraft_engine::LineEnding::None },
+    ];
+    for shape in shapes {
+        let style = Style::default_for(&shape);
+        let new = NewAnnotation { page: 0, shape, style, contents: String::new(), author: "Tester".into() };
+        assert!(h.state_mut().apply_edit(&ctx_h, Edit::AddAnnotation(new)));
+    }
+    let look = Edit::StyleAnnotation { page: 0, index: 0, color: Some([0.0, 0.5, 0.0]), opacity: Some(0.5), width: Some(4.0), endings: None };
+    assert!(h.state_mut().apply_edit(&ctx_h, look));
+    assert!(h.state_mut().apply_edit(&ctx_h, Edit::FillAnnotation { page: 0, index: 0, fill: Some([1.0, 1.0, 0.0]) }));
+    h.run_steps(2);
+    let props = |h: &Harness<'static, PdfCraftApp>, index| h.state().session.get(id).unwrap().comment_props(0, index).unwrap();
+    let (source, before) = (props(&h, 0), props(&h, 1));
+    assert_ne!(source.color, before.color);
+
+    h.state_mut().views[0].session.comments.clear_selection();
+    h.run_steps(1);
+    assert!(!h.execute("comment.match_properties"), "nothing selected: no look to take");
+    h.run_steps(2);
+    assert_eq!(crate::support::shown_notice(&h).as_deref(), Some("Select the comment whose look to copy first"));
+    h.state_mut().views[0].session.comments.select_only((0, 0));
+    h.ctx.set_os(egui::os::OperatingSystem::Windows);
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::CTRL | egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::C);
+    h.run_steps(3);
+    assert_eq!(props(&h, 1), before, "only a comment clicked takes the look");
+
+    // The oval's left edge, then the line.
+    click_pt(&mut h, (100.0, 40.0));
+    h.run_steps(3);
+    let oval = props(&h, 1);
+    assert_eq!((oval.color, oval.opacity, oval.width, oval.fill, oval.fill_opacity), (source.color, 0.5, Some(4.0), source.fill, source.fill_opacity));
+    click_pt(&mut h, (80.0, 100.0));
+    h.run_steps(3);
+    let line = props(&h, 2);
+    assert_eq!((line.color, line.opacity, line.width), (source.color, 0.5, Some(4.0)));
+    assert_eq!(props(&h, 0), source, "the comment the look is from keeps it");
+
+    // Escape ends it, and each comment is one step to undo.
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    h.state_mut().undo(&ctx_h);
+    assert_ne!(props(&h, 2).color, source.color);
+    assert_eq!(props(&h, 1), oval, "one step for each");
+    h.state_mut().undo(&ctx_h);
+    let undone = props(&h, 1);
+    assert_eq!((undone.color, undone.fill, undone.width), (before.color, before.fill, before.width), "all of the look goes back at once");
+    click_pt(&mut h, (100.0, 40.0));
+    h.run_steps(3);
+    assert_eq!(props(&h, 1).color, before.color, "after Escape a click only selects");
+}

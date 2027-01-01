@@ -142,6 +142,7 @@ const EDIT: &[&str] = &[
     SEP,
     "comment.copy",
     "comment.paste",
+    "comment.match_properties",
     SEP,
     "edit.column_select",
     "edit.snapshot",
@@ -411,7 +412,12 @@ impl PdfCraftApp {
         view.extend(list(PANES, &mut used));
         view.push(Node::submenu(
             tl!("Side panels"),
-            PANELS.iter().map(|(_, name, label)| Item::new(panel_command(name), tl!(label)).radio(false).into()).collect(),
+            PANELS.iter().map(|(_, name, label)| {
+                    let command = panel_command(name);
+                    let keys = crate::commands::bluebeam::shown(&command.id, None, windows);
+                    let item = Item::new(command, tl!(label)).radio(false);
+                    keys.map_or(item.clone(), |keys| item.shortcut(keys)).into()
+                }).collect(),
         ));
         view.extend(list(PANE_COMMANDS, &mut used));
         view.push(Node::Separator);
@@ -456,7 +462,7 @@ impl PdfCraftApp {
             },
         };
         let mut item = Item::new(id, label.map_or(english, str::to_owned));
-        if let Some(c) = shortcut.and_then(chord) {
+        if let Some(c) = crate::commands::bluebeam::shown(id, shortcut, windows) {
             item = item.shortcut(c);
         }
         if matches!(id, "view.layout.single" | "view.layout.two_up") || THEMES.contains(&id) {
@@ -732,7 +738,7 @@ mod tests {
             [
                 vec!["edit.undo", "edit.redo"],
                 vec![CUT, "edit.copy", PASTE, DELETE, SELECT_ALL, ">Pages"],
-                vec!["comment.copy", "comment.paste"],
+                vec!["comment.copy", "comment.paste", "comment.match_properties"],
                 vec!["edit.column_select", "edit.snapshot"],
                 vec!["edit.attach", "form.clear"],
                 vec!["edit.find", "edit.replace", "edit.advanced_search"],

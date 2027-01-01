@@ -2107,9 +2107,15 @@ fn navigation_history_for_os(os: egui::os::OperatingSystem) {
         |list: Value, id: &str| list["commands"].as_array().unwrap().iter().find(|cmd| cmd["id"] == id).unwrap()["enabled"].as_bool().unwrap();
     assert!(!enabled(ok(&mut h, &c, "ui.commands", json!({})), "view.previous_view"));
     assert!(call(&mut h, &c, "ui.command", json!({"id": "view.previous_view"})).is_err());
+    // Windows has Revu's keys (`commands::bluebeam`), where Ctrl+[ and ] order markups.
+    let (back, forward) = if os == egui::os::OperatingSystem::Windows {
+        (json!({"key": "ArrowLeft", "modifiers": {"alt": true}}), json!({"key": "ArrowRight", "modifiers": {"alt": true}}))
+    } else {
+        (json!({"key": "[", "modifiers": {"command": true}}), json!({"key": "]", "modifiers": {"command": true}}))
+    };
     // Empty-history shortcuts were silent before registry integration and must stay silent.
-    for key in ["[", "]"] {
-        ok(&mut h, &c, "ui.key", json!({"key": key, "modifiers": {"command": true}}));
+    for key in [&back, &forward] {
+        ok(&mut h, &c, "ui.key", key.clone());
         assert!(crate::support::shown_notice(&h).is_none(), "an unavailable history action must not ask to open the already-open document");
     }
     let before = h.state().session.get(h.state().views[0].id).unwrap().bytes.clone();
@@ -2126,9 +2132,9 @@ fn navigation_history_for_os(os: egui::os::OperatingSystem) {
     ok(&mut h, &c, "ui.command", json!({"id": "view.next_view"}));
     assert_eq!(h.state().views[0].current(), 3);
     ok(&mut h, &c, "ui.set", json!({"key": "page", "value": "5"}));
-    ok(&mut h, &c, "ui.key", json!({"key": "[", "modifiers": {"command": true}}));
+    ok(&mut h, &c, "ui.key", back);
     assert_eq!(h.state().views[0].current(), 3, "shortcut traverses exactly one history entry");
-    ok(&mut h, &c, "ui.key", json!({"key": "]", "modifiers": {"command": true}}));
+    ok(&mut h, &c, "ui.key", forward);
     assert_eq!(h.state().views[0].current(), 4);
     ok(&mut h, &c, "ui.command", json!({"id": "view.previous_view"}));
     let ctx_h = h.ctx.clone();

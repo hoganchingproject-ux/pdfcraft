@@ -41,6 +41,16 @@ pub(crate) const CATALOG_ONLY: &[(&str, &str, &str)] = &[
     (PANEL, "Side panel", "panel-right"),
     (DOCUMENT, "Switch to document", "file"),
     ("tool.group", "Tool group", "wrench"),
+    // Page modes and split view as one key each, as Bluebeam Revu has them (`bluebeam`).
+    ("view.mode.single", "Single page mode", "file-text"),
+    ("view.mode.continuous", "Continuous mode", "swap_vertical"),
+    ("view.mode.side_by_side", "Side by side mode", "columns-2"),
+    ("view.mode.continuous_side_by_side", "Continuous side by side mode", "columns-2"),
+    ("view.split.vertical", "Split vertically", "columns-2"),
+    ("view.split.horizontal", "Split horizontally", "rows-3"),
+    ("view.split.none", "End split view", "square"),
+    ("view.split.turn", "Turn the split", "columns-2"),
+    ("view.split.switch", "Switch to the other pane", "columns-2"),
 ];
 
 /// Commands whose chords and rows are the framework's clipboard commands.
@@ -79,6 +89,7 @@ pub(crate) fn catalog(mac: bool, windows: bool) -> Result<AppCatalog, CommandDef
         if !seen.insert(def.command.id.clone()) {
             return;
         }
+        let chords = super::bluebeam::chords(&def.command.id).filter(|_| windows).unwrap_or(chords);
         let def = if def.kind == CommandKind::Command {
             let kind = kind_of(&def.command.id);
             def.with_kind(kind)
@@ -117,7 +128,7 @@ pub(crate) fn catalog(mac: bool, windows: bool) -> Result<AppCatalog, CommandDef
     let catalog = AppCatalog::new(defs, u64::from(mac) | (u64::from(windows) << 1))?;
     // The framework's Quit defaults to Cmd+Q (Ctrl+Q off macOS). Linux and macOS bind Quit to app.quit, which beats that
     // default; Windows' Exit has no shortcut (#9227), so nothing would, and Ctrl+Q would ask to close the window.
-    Ok(if windows { catalog.replace_defaults(QuitCommand::Quit.id(), Vec::new()) } else { catalog })
+    Ok(if windows { super::bluebeam::clear(catalog).replace_defaults(QuitCommand::Quit.id(), Vec::new()) } else { catalog })
 }
 
 /// The chords a registry command takes beside its own shortcut: Alt+← / Alt+→ (⌥ on macOS) go back and forward

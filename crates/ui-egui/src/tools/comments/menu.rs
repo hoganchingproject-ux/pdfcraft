@@ -224,6 +224,13 @@ pub(crate) fn context_rows(ui: &mut egui::Ui, cx: CommentMenuCx<'_>) -> Option<C
             if row(ui, tl!(if several { "Delete comments" } else { "Delete" }), allowed && deletes) {
                 action = super::bridge::delete_selected(&mut view.session.comments, info).map(|e| CanvasAction::Edit(Box::new(e)));
             }
+            let mut matching = MenuItem::new(crate::commands::control_label("comment.match_properties")).enabled(allowed);
+            if let Some(text) = chord(ui, "comment.match_properties") {
+                matching = matching.shortcut(text);
+            }
+            if matching.show(ui).ran {
+                action = Some(CanvasAction::Command("comment.match_properties"));
+            }
             if row(ui, tl!("Properties…"), allowed) {
                 action = Some(CanvasAction::Properties(page, index));
             }

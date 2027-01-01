@@ -48,7 +48,10 @@ fn localized(def: &CommandDef) -> CommandDef {
 /// The keys the document view handles itself, which no catalog command binds.
 fn fixed_rows(ctx: &egui::Context) -> Vec<FixedRow> {
     let mac = crate::commands::mac_shortcuts(ctx);
+    let windows = crate::commands::windows_shortcuts(ctx);
     let key = |s: pdfcraft_engine::commands::Shortcut| crate::commands::shortcut_text(s, mac);
+    // A key that `bluebeam` may have moved.
+    let of = |id: &str, own| crate::commands::chord_label(ctx, id).unwrap_or_else(|| key(own));
     let pair = |a, b| format!("{} / {}", key(a), key(b));
     // Key names, translated where a catalog has them (not scanned as UI literals).
     let named = |k: &str| tl!(k).to_string();
@@ -58,19 +61,23 @@ fn fixed_rows(ctx: &egui::Context) -> Vec<FixedRow> {
     let group = tl!("Document view");
     // PLAN: `.chord(Trigger)` where a catalog binding could clash needs the engine `Shortcut` to `Trigger` conversion (pdf-chrome-w9's catalog)
     [
-        (pair(FIND_NEXT, FIND_PREV), tl!("Next / previous match").to_string()),
+        (if windows { "F3 / Shift+F3".to_owned() } else { pair(FIND_NEXT, FIND_PREV) }, tl!("Next / previous match").to_string()),
         (key(COPY), tl!("Copy selected text").to_string()),
         (named("Double-click"), tl!("Select a word").to_string()),
         (crate::i18n::key_name("Esc").to_string(), tl!("Clear selection / close find").to_string()),
-        (key(ACTUAL_SIZE), tl!("Actual size").to_string()),
-        (key(PAGE_LEVEL), tl!("Zoom to page level").to_string()),
-        (key(FIT_WIDTH), tl!("Fit to width").to_string()),
+        (of("view.zoom.actual_size", ACTUAL_SIZE), tl!("Actual size").to_string()),
+        (of("view.zoom.page_level", PAGE_LEVEL), tl!("Zoom to page level").to_string()),
+        (of("view.zoom.fit_width", FIT_WIDTH), tl!("Fit to width").to_string()),
         (pair(ZOOM_IN, ZOOM_OUT), scroll),
         (pair(ROTATE_CW, ROTATE_CCW), tl!("Rotate view").to_string()),
         (first_last, tl!("First / last page").to_string()),
         (format!("← / →, {}", pair(PAGE_PREV, PAGE_NEXT)), tl!("Previous / next page").to_string()),
         (named("V"), tl!("Select (V)").to_string()),
-        (named("H / Space (hold)"), tl!("Hand (H)").to_string()),
+        if windows {
+            (named("H / Space (hold)").replacen('H', "Shift+V", 1), crate::commands::control_label("view.hand_tool"))
+        } else {
+            (named("H / Space (hold)"), tl!("Hand (H)").to_string())
+        },
         (crate::i18n::key_name("Delete").to_string(), tl!("Delete selected pages (Organize)").to_string()),
         (key(SELECT_ALL), tl!("Select all pages (Organize)").to_string()),
     ]

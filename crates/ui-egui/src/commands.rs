@@ -5,6 +5,7 @@
 //! `PdfCraftApp::execute`: the runtime routes a fired command to [`PdfCraftApp::run_fired`], and
 //! one a key fired while it is disabled to [`PdfCraftApp::run_declined`].
 
+pub(crate) mod bluebeam;
 pub(crate) mod catalog;
 use craft::behavior::canvas::ZoomScheme;
 use craft::pages::PageDisplay;
@@ -67,6 +68,11 @@ pub(crate) fn shortcut_text(shortcut: Shortcut, mac: bool) -> String {
 /// clipboard chords for Copy and Paste, which the framework's clipboard commands own.
 pub(crate) fn chord_label(ctx: &egui::Context, id: &str) -> Option<String> {
     let mac = mac_shortcuts(ctx);
+    if windows_shortcuts(ctx)
+        && let Some(chords) = bluebeam::chords(id)
+    {
+        return chords.first().copied().map(bluebeam::text);
+    }
     let shortcut = commands::command(id)
         .and_then(|c| c.shortcut_for(mac))
         .or((id == "edit.copy").then_some(COPY))
@@ -252,6 +258,38 @@ impl PdfCraftApp {
                     v.view.fit = fit;
                 }
             }
+            "view.mode.single" | "view.mode.continuous" | "view.mode.side_by_side" | "view.mode.continuous_side_by_side" => {
+                if let Some(v) = active.and_then(|i| self.views.get_mut(i)) {
+                    v.view.display = if id.ends_with("side_by_side") { PageDisplay::TwoUp } else { PageDisplay::Single };
+                    v.view.continuous = id.starts_with("view.mode.continuous");
+                    v.view.go_to(v.current());
+                }
+            }
+            "view.split.vertical" | "view.split.horizontal" => {
+                let down = id == "view.split.horizontal";
+                match (self.panes.split.as_mut(), active) {
+                    (Some(split), _) => split.down = down,
+                    (None, Some(i)) => self.split_tab(ctx, i, down),
+                    (None, None) => {}
+                }
+            }
+            "view.split.none" => {
+                if self.panes.split.is_some() {
+                    self.unsplit();
+                }
+            }
+            "view.split.turn" => {
+                if let Some(split) = self.panes.split.as_mut() {
+                    split.down = !split.down;
+                }
+            }
+            "view.split.switch" => {
+                use crate::panes::Place;
+                if self.panes.split.is_some() {
+                    let second = active.and_then(|i| self.place_of(i)) == Some(Place::Second);
+                    self.activate_place(if second { Place::Main } else { Place::Second });
+                }
+            }
             "view.rail.left" | "view.rail.right" => {
                 use craft::behavior::DockSide;
                 let side = if id == "view.rail.left" { DockSide::Start } else { DockSide::End };
@@ -373,6 +411,9 @@ impl PdfCraftApp {
             && match spec.id {
                 "comment.copy" => self.active.and_then(|i| self.views.get(i)).is_some_and(|v| v.session.comments.primary().is_some()),
                 "comment.paste" => self.comment_clipboard.is_some(),
+                "comment.match_properties" => {
+                    self.match_look.is_some() || self.active.and_then(|i| self.views.get(i)).is_some_and(|v| v.session.comments.primary().is_some())
+                }
                 "view.previous_view" => self.active.and_then(|i| self.views.get(i)).is_some_and(|v| !v.back.is_empty()),
                 "view.next_view" => self.active.and_then(|i| self.views.get(i)).is_some_and(|v| !v.forward.is_empty()),
                 _ => true,
@@ -439,6 +480,12 @@ impl PdfCraftApp {
                 }
             }
             commands::Needs::Unlock if self.active.is_some() => tl!("This document has no restrictions to lift").to_string(),
+            commands::Needs::Annotate
+                if spec.id == "comment.match_properties"
+                    && self.active_ids().and_then(|(_, id)| self.session.get(id)).is_some_and(|d| d.allows_annotation()) =>
+            {
+                tl!("Select the comment whose look to copy first").to_string()
+            }
             commands::Needs::Assembly
             | commands::Needs::PageExtraction
             | commands::Needs::Modification
@@ -947,6 +994,7 @@ impl PdfCraftApp {
                 let Some(i) = active else { return Some(false) };
                 return Some(self.copy_selected_comments(i));
             }
+            "comment.match_properties" => return Some(self.toggle_match_look()),
             "comment.paste" => {
                 let Some(i) = active else { return Some(false) };
                 return Some(self.paste_comments(ctx, i, None, None));

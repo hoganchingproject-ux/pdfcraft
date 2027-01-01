@@ -121,6 +121,7 @@ use canvas::signature_drag;
 use canvas::zoom_snap;
 pub use dialogs::bookmark_styles_ui;
 use dialogs::comment_props;
+use dialogs::match_look;
 use dialogs::convert_colours_ui;
 use dialogs::hairlines_ui;
 use dialogs::marks_ui;
@@ -844,6 +845,8 @@ pub struct PdfCraftApp {
     pub sign_graphic: sign_ui::SignGraphic,
     /// The Comment Properties dialog, while it is open.
     pub comment_props: Option<comment_props::CommentPropsDialog>,
+    /// The look Match properties gives the comments clicked, while it is on.
+    pub(crate) match_look: Option<match_look::MatchLook>,
     pub redact_prefs: RedactPrefs,
     /// The Redaction Tool Properties kept for the next run (what the last OK with "Make
     /// properties default" ticked left).

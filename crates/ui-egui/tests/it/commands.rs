@@ -153,8 +153,8 @@ fn every_registered_command_is_implemented() {
             use pdfcraft_engine::{Edit, PrinterMarks};
             app.apply_edit(&egui::Context::default(), Edit::AddPrinterMarks { pages: vec![0], settings: PrinterMarks::default(), replace: false });
         }
-        // Copying comments needs a selected comment; pasting needs copied ones.
-        if matches!(spec.id, "comment.copy" | "comment.paste") {
+        // Copying comments, or their look, needs a selected comment; pasting needs copied ones.
+        if matches!(spec.id, "comment.copy" | "comment.paste" | "comment.match_properties") {
             let shape = pdfcraft_engine::Shape::Rectangle { rect: [10.0, 10.0, 50.0, 50.0] };
             let style = pdfcraft_engine::Style::default_for(&shape);
             assert!(app.apply_edit(
@@ -514,14 +514,14 @@ fn f11_toggles_full_screen_with_menu_bar_apart_from_full_screen_mode() {
 
     h.key_press(Key::F11);
     h.run_steps(2);
-    h.key_press_modifiers(Modifiers::COMMAND, Key::L);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
     h.run_steps(2);
     assert!(h.state().full_screen());
-    h.key_press_modifiers(Modifiers::COMMAND, Key::L);
+    h.key_press(Key::Escape);
     h.run_steps(2);
     assert_eq!(h.state().screen_mode, ScreenMode::FullScreenWithMenuBar, "leaving full screen mode keeps the full-screen window");
 
-    h.key_press_modifiers(Modifiers::COMMAND, Key::L);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
     h.run_steps(2);
     h.key_press(Key::F11);
     h.run_steps(2);
@@ -702,9 +702,9 @@ fn localized_shortcuts_update_immediately_and_keep_command_ids_and_key_bindings(
     h.ctx.set_os(OperatingSystem::Windows);
     h.set_option("language", "de").unwrap();
     h.run_steps(2);
-    h.key_press_modifiers(Modifiers::CTRL | Modifiers::COMMAND, Key::K);
+    h.key_press_modifiers(Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT, Key::K);
     h.run_steps(3);
-    assert!(palette_open(&h), "the localized Strg+K display still binds Ctrl+K");
+    assert!(palette_open(&h), "the localized Strg+Umschalt+K display still binds Ctrl+Shift+K");
 }
 
 /// Searching by the stable command id works in a translated interface: the id is typed into the open palette
@@ -719,7 +719,7 @@ fn palette_search_by_command_id_runs_the_command_in_a_translated_interface() {
     h.ctx.set_os(OperatingSystem::Windows);
     h.set_option("language", "de").unwrap();
     h.run_steps(2);
-    h.key_press_modifiers(Modifiers::CTRL | Modifiers::COMMAND, Key::K);
+    h.key_press_modifiers(Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT, Key::K);
     h.run_steps(3);
     assert!(palette_open(&h));
     h.event(egui::Event::Text("view.read_mode".into()));
@@ -801,4 +801,108 @@ fn command_w_closes_empty_macos_window_but_not_an_empty_windows_window() {
         h.step();
         assert_eq!(close_requested(&h), should_close, "{os:?}: only an empty macOS window should close");
     }
+}
+
+/// On Windows the keys are Bluebeam Revu's: tools on single letters, page modes and split view on Ctrl and a digit,
+/// panels on Alt. A letter typed in a text field stays text.
+#[test]
+fn windows_has_the_keys_of_revu() {
+    let (mut h, c) = harness_controlled();
+    h.ctx.set_os(OperatingSystem::Windows);
+    h.run_steps(2);
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let press = |h: &mut Harness<'static, PdfCraftApp>, modifiers, key| {
+        h.key_press_modifiers(modifiers, key);
+        h.run_steps(3);
+    };
+    let tool = |h: &Harness<'static, PdfCraftApp>| format!("{:?}", h.state().quick_tool);
+
+    let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
+    for (modifiers, key, expected) in [
+        (Modifiers::NONE, Key::L, "Comment(Line)"),
+        (Modifiers::NONE, Key::A, "Comment(Arrow)"),
+        (Modifiers::NONE, Key::R, "Comment(Rectangle)"),
+        (Modifiers::NONE, Key::E, "Comment(Oval)"),
+        (Modifiers::NONE, Key::C, "Comment(Cloud)"),
+        (Modifiers::NONE, Key::Q, "Comment(Callout)"),
+        (Modifiers::NONE, Key::T, "Comment(TextBox)"),
+        (Modifiers::NONE, Key::P, "Comment(Ink)"),
+        (Modifiers::NONE, Key::N, "Comment(Note)"),
+        (Modifiers::NONE, Key::H, "Comment(Highlight)"),
+        (Modifiers::SHIFT, Key::P, "Comment(Polygon)"),
+        (Modifiers::SHIFT, Key::N, "Comment(PolyLine)"),
+        (Modifiers::SHIFT, Key::V, "Hand"),
+        (Modifiers::NONE, Key::Z, "MarqueeZoom"),
+        (Modifiers::NONE, Key::G, "Snapshot"),
+        (Modifiers::NONE, Key::M, "Measure(Distance)"),
+        (alt_shift, Key::A, "Measure(Area)"),
+        (alt_shift, Key::P, "Measure(Perimeter)"),
+        (Modifiers::NONE, Key::V, "Select"),
+    ] {
+        press(&mut h, modifiers, key);
+        assert_eq!(tool(&h), expected, "{modifiers:?} {key:?}");
+    }
+
+    for (key, display, continuous) in [
+        (Key::Num7, craft::pages::PageDisplay::TwoUp, true),
+        (Key::Num6, craft::pages::PageDisplay::TwoUp, false),
+        (Key::Num5, craft::pages::PageDisplay::Single, true),
+        (Key::Num4, craft::pages::PageDisplay::Single, false),
+    ] {
+        press(&mut h, ctrl, key);
+        let view = &h.state().views[0].view;
+        assert_eq!((view.display, view.continuous), (display, continuous), "Ctrl+{key:?}");
+    }
+
+    for (key, panel) in [
+        (Key::T, "Pages"),
+        (Key::B, "Bookmarks"),
+        (Key::L, "Comments"),
+        (Key::Y, "Layers"),
+        (Key::P, "Properties"),
+    ] {
+        press(&mut h, Modifiers::ALT, key);
+        assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["right_panel"], json!(panel), "Alt+{key:?}");
+    }
+
+    let split = |h: &Harness<'static, PdfCraftApp>| h.state().panes.split.map(|s| s.down);
+    press(&mut h, ctrl, Key::Num2);
+    assert_eq!(split(&h), Some(false), "Ctrl+2 splits side by side");
+    let front = h.state().active;
+    press(&mut h, ctrl, Key::Num1);
+    assert_ne!(h.state().active, front, "Ctrl+1 goes to the other pane");
+    press(&mut h, ctrl, Key::I);
+    assert_eq!(split(&h), Some(true), "Ctrl+I turns the split");
+    press(&mut h, ctrl | Modifiers::SHIFT, Key::Num2);
+    assert_eq!(split(&h), None, "Ctrl+Shift+2 ends it");
+    press(&mut h, ctrl | Modifiers::SHIFT, Key::Num2);
+    assert_eq!(split(&h), None, "and does nothing without one");
+    press(&mut h, ctrl, Key::H);
+    assert_eq!(split(&h), Some(true), "Ctrl+H splits one above the other");
+    press(&mut h, ctrl | Modifiers::SHIFT, Key::Num2);
+
+    for (key, fit) in [(Key::Num9, "Page"), (Key::Num0, "Width")] {
+        press(&mut h, ctrl, key);
+        assert_eq!(format!("{:?}", h.state().views[0].view.fit), fit, "Ctrl+{key:?}");
+    }
+    press(&mut h, ctrl, Key::Num8);
+    let zoom = h.state().views[0].view.zoom;
+    press(&mut h, Modifiers::NONE, Key::Plus);
+    assert!(h.state().views[0].view.zoom > zoom, "+ zooms in");
+    press(&mut h, Modifiers::NONE, Key::Minus);
+    assert!((h.state().views[0].view.zoom - zoom).abs() < 1e-3, "- zooms out");
+
+    let pages = |h: &Harness<'static, PdfCraftApp>| h.state().session.get(h.state().views[0].id).unwrap().info.pages.len();
+    press(&mut h, ctrl | Modifiers::SHIFT, Key::N);
+    assert_eq!(pages(&h), 4, "Ctrl+Shift+N inserts a blank page");
+    press(&mut h, ctrl, Key::Z);
+    assert_eq!(pages(&h), 3);
+    press(&mut h, ctrl, Key::Y);
+    assert_eq!(pages(&h), 4, "Ctrl+Y does it again");
+
+    press(&mut h, Modifiers::NONE, Key::L);
+    assert_eq!(tool(&h), "Comment(Line)");
+    press(&mut h, ctrl, Key::F);
+    press(&mut h, Modifiers::NONE, Key::A);
+    assert_eq!(tool(&h), "Comment(Line)", "a letter typed in the Find box picks no tool");
 }
